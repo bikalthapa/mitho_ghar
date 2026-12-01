@@ -1,7 +1,6 @@
 <?php
 declare(strict_types=1);
 
-define('INSTALL_DB_NAME', 'mitho_ghar');
 define('CONFIG_FILE', __DIR__ . '/config/database.php');
 
 $error = '';
@@ -21,8 +20,8 @@ try {
         }
     }
 
-    if (DB_NAME !== INSTALL_DB_NAME) {
-        throw new RuntimeException('DB_NAME in config/database.php must be ' . INSTALL_DB_NAME . '.');
+    if (!is_string(DB_NAME) || trim(DB_NAME) === '' || strlen(DB_NAME) > 64 || strpos(DB_NAME, "\0") !== false) {
+        throw new RuntimeException('Set DB_NAME in config/database.php to a valid database name (1-64 characters).');
     }
 
     if (trim(INSTALL_ADMIN_NAME) === '' || trim(INSTALL_ADMIN_USERNAME) === '') {
@@ -43,16 +42,17 @@ try {
         WHERE table_schema = ?
           AND table_name IN ('users', 'categories', 'menu_items', 'dining_tables', 'orders', 'order_items')
     ");
-    $databaseName = INSTALL_DB_NAME;
+    $databaseName = DB_NAME;
     $check->bind_param('s', $databaseName);
     $check->execute();
     $installed = (int)$check->get_result()->fetch_assoc()['table_count'] === 6;
     $check->close();
 
     if (!$installed && $_SERVER['REQUEST_METHOD'] === 'POST') {
-        $db->query("CREATE DATABASE IF NOT EXISTS `" . INSTALL_DB_NAME . "`
+        $escapedDatabaseName = str_replace('`', '``', DB_NAME);
+        $db->query("CREATE DATABASE IF NOT EXISTS `" . $escapedDatabaseName . "`
                     CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
-        $db->select_db(INSTALL_DB_NAME);
+        $db->select_db(DB_NAME);
 
         $db->query("
             CREATE TABLE IF NOT EXISTS users (
