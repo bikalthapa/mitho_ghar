@@ -1,6 +1,7 @@
 /*
   ESP32-S3 LINE FOLLOWER
   QTR-8RC + L298N + WiFi Access Point + Permanent Flash Storage
+  + Dead-End 360° Line Search + Debounced Full-Black Stop
 
   ESP32 Arduino Core 3.x
 
@@ -51,6 +52,15 @@ const uint8_t sensorPins[SENSOR_COUNT] = {
 #define CALIBRATION_SPEED 100
 #define CALIBRATION_ROTATION_TIME 3000
 
+// Dead-end / line-lost 360° search settings
+#define SEARCH_SPEED 95
+#define SEARCH_TIMEOUT 2500
+
+// Full-black stop line settings (normalized sensorValue is 0..1000)
+#define FULL_BLACK_THRESHOLD 750
+#define FULL_BLACK_MIN_SENSORS 7
+#define FULL_BLACK_CONFIRM_COUNT 5
+
 // NVS keys and namespace must be <= 15 characters
 #define NVS_NAMESPACE "linebot"
 
@@ -69,6 +79,8 @@ int sensorValue[SENSOR_COUNT];
 
 int linePosition = 3500;
 int activeSensors = 0;
+int fullBlackSensors = 0;
+int fullBlackStreak = 0;
 
 float Kp = 0.06;
 float Ki = 0.0;
@@ -84,6 +96,12 @@ bool running = false;
 bool calibrated = false;
 bool calibrating = false;
 
+// Line search state for dead ends
+bool searching = false;
+int searchDir = 1; // 1 = spin right, -1 = spin left
+uint32_t searchStart = 0;
+uint32_t runStartTime = 0;
+
 bool invertLeft = false;
 bool invertRight = false;
 bool swapMotors = false;
@@ -97,6 +115,7 @@ uint32_t buttonTime = 0;
 // Forward declarations for motor helpers used in calibration
 void drive(int left, int right);
 void stopMotors();
+void stopBot();
 
 // =================================================
 // 4. PERMANENT STORAGE (NVS / PREFERENCES)
@@ -128,7 +147,6 @@ void saveSettingsToFlash() {
 void loadAllFromFlash() {
   prefs.begin(NVS_NAMESPACE, true);
 
-  // Load PID & motor settings
   Kp = prefs.getFloat("kp", Kp);
   Ki = prefs.getFloat("ki", Ki);
   Kd = prefs.getFloat("kd", Kd);
@@ -139,7 +157,6 @@ void loadAllFromFlash() {
   invertRight = prefs.getBool("invRight", invertRight);
   swapMotors = prefs.getBool("swapMot", swapMotors);
 
-  // Load calibration if valid
   bool savedCal = prefs.getBool("calOk", false);
   size_t minLen = prefs.getBytesLength("sMin");
   size_t maxLen = prefs.getBytesLength("sMax");
@@ -166,8 +183,6 @@ void loadAllFromFlash() {
 // 5. SENSOR READING
 // =================================================
 
-// Higher reading generally means darker surface.
-
 void readSensors() {
   for (int i = 0; i < SENSOR_COUNT; i++) {
     raw[i] = analogRead(sensorPins[i]);
@@ -179,8 +194,9 @@ void readSensors() {
 // =================================================
 
 void startCalibration() {
-
   running = false;
+  searching = false;
+  fullBlackStreak = 0;
   stopMotors();
 
   calibrating = true;
@@ -196,27 +212,18 @@ void startCalibration() {
   Serial.println("Automatic calibration started.");
   Serial.println("Robot rotating 360 degrees...");
 
-  // Rotate in place
   drive(-CALIBRATION_SPEED, CALIBRATION_SPEED);
 }
 
 void calibrationTask() {
-
-  // Collect sensor readings during rotation
   readSensors();
 
   for (int i = 0; i < SENSOR_COUNT; i++) {
-
-    if (raw[i] < sensorMin[i])
-      sensorMin[i] = raw[i];
-
-    if (raw[i] > sensorMax[i])
-      sensorMax[i] = raw[i];
+    if (raw[i] < sensorMin[i]) sensorMin[i] = raw[i];
+    if (raw[i] > sensorMax[i]) sensorMax[i] = raw[i];
   }
 
-  // Finish after rotation duration
   if (millis() - calibrationStart >= CALIBRATION_ROTATION_TIME) {
-
     stopMotors();
 
     calibrating = false;
@@ -225,7 +232,6 @@ void calibrationTask() {
     Serial.println("\nCalibration Results:");
 
     for (int i = 0; i < SENSOR_COUNT; i++) {
-
       uint16_t range = sensorMax[i] - sensorMin[i];
 
       Serial.printf(
@@ -258,42 +264,37 @@ void calibrationTask() {
 }
 
 // =================================================
-// 7. LINE POSITION
+// 7. LINE POSITION & FULL-BLACK DETECTION
 // =================================================
 
-// OUT1 = 0
-// OUT8 = 7000
-// Black line on white floor.
-
 int calculatePosition() {
-
   readSensors();
 
   long weighted = 0;
   long total = 0;
 
   activeSensors = 0;
+  fullBlackSensors = 0;
 
   for (int i = 0; i < SENSOR_COUNT; i++) {
-
     sensorValue[i] = 0;
 
     int range = sensorMax[i] - sensorMin[i];
 
     if (range >= MIN_RANGE) {
-
       sensorValue[i] = constrain(
         (long)(raw[i] - sensorMin[i]) * 1000 / range,
         0,
         1000);
     }
 
+    if (sensorValue[i] >= FULL_BLACK_THRESHOLD) {
+      fullBlackSensors++;
+    }
+
     if (sensorValue[i] > 250) {
-
       total += sensorValue[i];
-
       weighted += (long)sensorValue[i] * i * 1000;
-
       activeSensors++;
     }
   }
@@ -327,7 +328,6 @@ void motorChannel(
 }
 
 void drive(int left, int right) {
-
   if (swapMotors) {
     int temp = left;
     left = right;
@@ -347,13 +347,16 @@ void stopMotors() {
 // =================================================
 
 void startBot() {
-
   if (!calibrated || calibrating) return;
 
   integral = 0;
   lastError = 0;
+  searching = false;
+  fullBlackStreak = 0;
 
-  lastPID = millis();
+  uint32_t now = millis();
+  lastPID = now;
+  runStartTime = now;
 
   running = true;
 
@@ -361,8 +364,9 @@ void startBot() {
 }
 
 void stopBot() {
-
   running = false;
+  searching = false;
+  fullBlackStreak = 0;
 
   stopMotors();
 
@@ -370,33 +374,63 @@ void stopBot() {
 }
 
 // =================================================
-// 10. PID LINE FOLLOWING
+// 10. PID LINE FOLLOWING + FULL-BLACK STOP + 360° SEARCH
 // =================================================
 
 void followLine() {
-
   uint32_t now = millis();
 
   if (now - lastPID < PID_INTERVAL) return;
 
   float dt = (now - lastPID) / 1000.0;
-
   lastPID = now;
 
   int position = calculatePosition();
 
-  // Line lost: rotate toward last known direction.
-  if (activeSensors == 0) {
+  // Confirm full black across consecutive samples after a brief start grace period
+  if (now - runStartTime > 250) {
+    if (fullBlackSensors >= FULL_BLACK_MIN_SENSORS) {
+      fullBlackStreak++;
+      if (fullBlackStreak >= FULL_BLACK_CONFIRM_COUNT) {
+        Serial.printf("Full black confirmed (%d/%d sensors). Stopping.\n",
+                      fullBlackSensors, SENSOR_COUNT);
+        stopBot();
+        digitalWrite(BUZZER, HIGH);
+        delay(120);
+        digitalWrite(BUZZER, LOW);
+        return;
+      }
+    } else {
+      fullBlackStreak = 0;
+    }
+  }
 
+  // Dead end / line lost: rotate up to 360° until line is reacquired
+  if (activeSensors == 0) {
     integral = 0;
 
-    if (lastError < 0) {
-      drive(-90, 90);
-    } else {
-      drive(90, -90);
+    if (!searching) {
+      searching = true;
+      searchStart = now;
+      // Rotate toward last known line side
+      searchDir = (lastError < 0) ? -1 : 1;
+      Serial.println("Dead end / line lost: starting 360° search.");
     }
 
+    if (now - searchStart >= SEARCH_TIMEOUT) {
+      Serial.println("360° search complete: no line found. Stopping.");
+      stopBot();
+      return;
+    }
+
+    drive(searchDir * SEARCH_SPEED, -searchDir * SEARCH_SPEED);
     return;
+  }
+
+  // Line found again
+  if (searching) {
+    searching = false;
+    Serial.println("Line reacquired! Resuming PID.");
   }
 
   // Error: positive means line is on the right.
@@ -408,7 +442,6 @@ void followLine() {
     20000.0);
 
   float derivative = (error - lastError) / dt;
-
   lastError = error;
 
   float correction =
@@ -432,18 +465,14 @@ void followLine() {
 // =================================================
 
 void buttonTask() {
-
   bool current = digitalRead(BUTTON);
 
   if (current != lastButton) {
-
     if (millis() - buttonTime > 40) {
-
       buttonTime = millis();
       lastButton = current;
 
       if (current == LOW) {
-
         if (running) {
           stopBot();
         } else {
@@ -655,7 +684,6 @@ const char webpage[] PROGMEM = R"rawliteral(
       let pollingTimer = null;
       let robotRunning = false;
 
-      // Send a normal request
       async function request(url) {
         try {
           const response = await fetch(url);
@@ -666,15 +694,11 @@ const char webpage[] PROGMEM = R"rawliteral(
       }
 
       async function calibrateRobot() {
-
         await request('/calibrate');
-
         robotRunning = false;
-
         startLiveUpdates();
       }
 
-      // Load settings only once when dashboard opens
       async function loadInitialSettings() {
         try {
           let s = await (await fetch('/status')).json();
@@ -707,82 +731,55 @@ const char webpage[] PROGMEM = R"rawliteral(
         }
       }
 
-      // Apply settings
       async function apply() {
-
         let params = new URLSearchParams({
-
           kp: $('kp').value,
           ki: $('ki').value,
           kd: $('kd').value,
-
           base: $('base').value,
           max: $('max').value,
-
           left: +$('left').checked,
           right: +$('right').checked,
           swap: +$('swap').checked
-
         });
 
         await request('/settings?' + params);
-
         console.log('Settings saved and applied');
       }
 
-      // START
       async function startRobot() {
-
         await request('/start');
-
         let s = await (await fetch('/status')).json();
-
         robotRunning = s.running;
-
         if (robotRunning) {
           startLiveUpdates();
         }
-
         $('status').textContent =
           robotRunning ? 'RUNNING' : 'STOPPED';
       }
 
-      // STOP
       async function stopRobot() {
-
         await request('/stop');
-
         robotRunning = false;
-
         stopLiveUpdates();
-
         $('status').textContent = 'STOPPED';
       }
 
-      // Start live sensor updates
       function startLiveUpdates() {
-
         if (pollingTimer !== null) return;
-
         updateLiveData();
-
         pollingTimer = setInterval(updateLiveData, 200);
       }
 
-      // Stop live sensor updates
       function stopLiveUpdates() {
-
         if (pollingTimer !== null) {
           clearInterval(pollingTimer);
           pollingTimer = null;
         }
       }
 
-      // Only update live sensor information
       async function updateLiveData() {
-
         try {
-
           let response = await fetch('/status');
           let s = await response.json();
 
@@ -800,17 +797,11 @@ const char webpage[] PROGMEM = R"rawliteral(
           $('pos').textContent = s.position;
 
           $('sensors').innerHTML = s.raw.map((v,i) => `
-
             <div class="sensor ${s.value[i] > 250 ? 'active' : ''}">
-
               <small>S${i+1}</small>
-
               <div class="value">${v}</div>
-
               <small>${isCalibrating ? 'Sampling...' : s.value[i]}</small>
-
             </div>
-
           `).join('');
 
           if (!s.running && !isCalibrating) {
@@ -822,7 +813,6 @@ const char webpage[] PROGMEM = R"rawliteral(
         }
       }
 
-      // Initialize dashboard
       loadInitialSettings();
 
     </script>
@@ -856,7 +846,6 @@ void setupWebServer() {
     if (!running && !calibrating) {
       startCalibration();
     }
-
     server.send(200, "text/plain", "OK");
   });
 
@@ -894,12 +883,10 @@ void setupWebServer() {
   });
 
   server.on("/status", []() {
-
     String json = "{";
 
     json += "\"running\":" + String(running ? "true" : "false");
-    json += ",\"calibrating\":" +
-            String(calibrating ? "true" : "false");
+    json += ",\"calibrating\":" + String(calibrating ? "true" : "false");
     json += ",\"calibrated\":" + String(calibrated ? "true" : "false");
 
     json += ",\"position\":" + String(linePosition);
@@ -916,14 +903,12 @@ void setupWebServer() {
     json += ",\"swap\":" + String(swapMotors ? "true" : "false");
 
     json += ",\"raw\":[";
-
     for (int i = 0; i < SENSOR_COUNT; i++) {
       json += String(raw[i]);
       if (i < SENSOR_COUNT - 1) json += ",";
     }
 
     json += "],\"value\":[";
-
     for (int i = 0; i < SENSOR_COUNT; i++) {
       json += String(sensorValue[i]);
       if (i < SENSOR_COUNT - 1) json += ",";
@@ -942,14 +927,11 @@ void setupWebServer() {
 // =================================================
 
 void setup() {
-
   Serial.begin(115200);
 
-  // Sensor emitter
   pinMode(LEDON, OUTPUT);
   digitalWrite(LEDON, HIGH);
 
-  // Motors
   pinMode(IN1, OUTPUT);
   pinMode(IN2, OUTPUT);
   pinMode(IN3, OUTPUT);
@@ -958,7 +940,6 @@ void setup() {
   ledcAttach(ENA, 10000, 8);
   ledcAttach(ENB, 10000, 8);
 
-  // Button and buzzer
   pinMode(BUTTON, INPUT_PULLUP);
 
   pinMode(BUZZER, OUTPUT);
@@ -966,20 +947,15 @@ void setup() {
 
   stopMotors();
 
-  // Load all saved calibration and tuning parameters
   loadAllFromFlash();
 
-  // Access Point ONLY. No router connection.
   WiFi.mode(WIFI_AP);
-
   WiFi.softAP(WIFI_NAME, WIFI_PASS, 1, 0, 4);
 
   Serial.println();
   Serial.println("LineBot Started");
-
   Serial.print("WiFi Name: ");
   Serial.println(WIFI_NAME);
-
   Serial.print("Dashboard: http://");
   Serial.println(WiFi.softAPIP());
 
@@ -995,7 +971,6 @@ void setup() {
 // =================================================
 
 void loop() {
-
   server.handleClient();
 
   buttonTask();
