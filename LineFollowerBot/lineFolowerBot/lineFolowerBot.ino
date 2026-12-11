@@ -10,7 +10,7 @@
   WiFi: LineBot-Setup
   Password: 12345678
 
-  Configure station Wi-Fi and the HTTP API endpoint from the dashboard.
+  Configure station Wi-Fi and the API endpoint from the dashboard.
   Set BOT_KEY below to the same value configured in config/database.php.
 */
 
@@ -19,7 +19,12 @@
 #include <WebServer.h>
 #include <Preferences.h>
 #include <WiFiClient.h>
+#include <WiFiClientSecure.h>
 #include <HTTPClient.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
+#include <time.h>
 
 // =================================================
 // 1. PIN CONFIGURATION
@@ -56,6 +61,39 @@ String wifiSsid;
 String wifiPassword;
 String botApiUrl;
 const char BOT_KEY[] = "a1b2c3d4e5f6g7h8"; // must match config/database.php
+const char BOT_ROOT_CA[] PROGMEM = R"PEM(
+-----BEGIN CERTIFICATE-----
+MIIFazCCA1OgAwIBAgIRAIIQz7DSQONZRGPgu2OCiwAwDQYJKoZIhvcNAQELBQAw
+TzELMAkGA1UEBhMCVVMxKTAnBgNVBAoTIEludGVybmV0IFNlY3VyaXR5IFJlc2Vh
+cmNoIEdyb3VwMRUwEwYDVQQDEwxJU1JHIFJvb3QgWDEwHhcNMTUwNjA0MTEwNDM4
+WhcNMzUwNjA0MTEwNDM4WjBPMQswCQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJu
+ZXQgU2VjdXJpdHkgUmVzZWFyY2ggR3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBY
+MTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBAK3oJHP0FDfzm54rVygc
+h77ct984kIxuPOZXoHj3dcKi/vVqbvYATyjb3miGbESTtrFj/RQSa78f0uoxmyF+
+0TM8ukj13Xnfs7j/EvEhmkvBioZxaUpmZmyPfjxwv60pIgbz5MDmgK7iS4+3mX6U
+A5/TR5d8mUgjU+g4rk8Kb4Mu0UlXjIB0ttov0DiNewNwIRt18jA8+o+u3dpjq+sW
+T8KOEUt+zwvo/7V3LvSye0rgTBIlDHCNAymg4VMk7BPZ7hm/ELNKjD+Jo2FR3qyH
+B5T0Y3HsLuJvW5iB4YlcNHlsdu87kGJ55tukmi8mxdAQ4Q7e2RCOFvu396j3x+UC
+B5iPNgiV5+I3lg02dZ77DnKxHZu8A/lJBdiB3QW0KtZB6awBdpUKD9jf1b0SHzUv
+KBds0pjBqAlkd25HN7rOrFleaJ1/ctaJxQZBKT5ZPt0m9STJEadao0xAH0ahmbWn
+OlFuhjuefXKnEgV4We0+UXgVCwOPjdAvBbI+e0ocS3MFEvzG6uBQE3xDk3SzynTn
+jh8BCNAw1FtxNrQHusEwMFxIt4I7mKZ9YIqioymCzLq9gwQbooMDQaHWBfEbwrbw
+qHyGO0aoSCqI3Haadr8faqU9GY/rOPNk3sgrDQoo//fb4hVC1CLQJ13hef4Y53CI
+rU7m2Ys6xt0nUW7/vGT1M0NPAgMBAAGjQjBAMA4GA1UdDwEB/wQEAwIBBjAPBgNV
+HRMBAf8EBTADAQH/MB0GA1UdDgQWBBR5tFnme7bl5AFzgAiIyBpY9umbbjANBgkq
+hkiG9w0BAQsFAAOCAgEAVR9YqbyyqFDQDLHYGmkgJykIrGF1XIpu+ILlaS/V9lZL
+ubhzEFnTIZd+50xx+7LSYK05qAvqFyFWhfFQDlnrzuBZ6brJFe+GnY+EgPbk6ZGQ
+3BebYhtF8GaV0nxvwuo77x/Py9auJ/GpsMiu/X1+mvoiBOv/2X/qkSsisRcOj/KK
+NFtY2PwByVS5uCbMiogziUwthDyC3+6WVwW6LLv3xLfHTjuCvjHIInNzktHCgKQ5
+ORAzI4JMPJ+GslWYHb4phowim57iaztXOoJwTdwJx4nLCgdNbOhdjsnvzqvHu7Ur
+TkXWStAmzOVyyghqpZXjFaH3pO3JLF+l+/+sKAIuvtd7u+Nxe5AW0wdeRlN8NwdC
+jNPElpzVmbUq4JUagEiuTDkHzsxHpFKVK7q4+63SM1N95R1NbdWhscdCb+ZAJzVc
+oyi3B43njTOQ5yOf+1CceWxG1bQVs5ZufpsMljq4Ui0/1lvh+wjChP4kqKOJ2qxq
+4RgqsahDYVvTH9w7jXbyLeiNdd8XM2w9U/t7y0Ff/9yi0GE44Za4rF2LN9d11TPA
+mRGunUHBcnWEvgJBQl9nJEiU0Zsnvgc/ubhPgXRR4Xq37Z0j4r7g1SgEEzwxA57d
+emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
+-----END CERTIFICATE-----
+)PEM";
 
 #define SENSOR_TIMEOUT 2500
 #define MIN_RANGE 100
@@ -97,8 +135,9 @@ const char BOT_KEY[] = "a1b2c3d4e5f6g7h8"; // must match config/database.php
 
 // NVS keys and namespace must be <= 15 characters
 #define NVS_NAMESPACE "linebot"
+#define BOT_HEARTBEAT_INTERVAL_MS 15000
 
-#define FW_VERSION "arena-5-markers v9 (equal-speed U-turn + marker-clear detection)"
+#define FW_VERSION "arena-5-markers v10 (API heartbeat + HTTPS)"
 
 // Motor PWM frequency. 10 kHz gives the L298N better low-speed torque than 20 kHz.
 // If the motors whine, raise the U-turn speed in the dashboard.
@@ -110,6 +149,7 @@ const char BOT_KEY[] = "a1b2c3d4e5f6g7h8"; // must match config/database.php
 
 WebServer server(80);
 Preferences prefs;
+SemaphoreHandle_t botApiMutex = nullptr;
 
 uint16_t raw[SENSOR_COUNT];
 uint16_t sensorMin[SENSOR_COUNT];
@@ -475,16 +515,39 @@ void brakeMotors() {
 // 9. START / STOP
 // =================================================
 
+class BotApiMutexGuard {
+ public:
+  explicit BotApiMutexGuard(SemaphoreHandle_t mutex)
+      : mutex_(mutex),
+        locked_(mutex_ == nullptr || xSemaphoreTake(mutex_, portMAX_DELAY) == pdTRUE) {}
+
+  ~BotApiMutexGuard() {
+    if (mutex_ != nullptr && locked_) xSemaphoreGive(mutex_);
+  }
+
+  bool locked() const { return locked_; }
+
+ private:
+  SemaphoreHandle_t mutex_;
+  bool locked_;
+};
+
 bool botApiRequest(const char* action, const char* method, const String& body,
                    String& responseBody, String& error) {
   if (!WiFi.isConnected()) {
     error = "Station Wi-Fi is not connected.";
     return false;
   }
-  if (!botApiUrl.startsWith("http://") ||
+  BotApiMutexGuard apiLock(botApiMutex);
+  if (!apiLock.locked()) {
+    error = "Could not lock the API connection.";
+    return false;
+  }
+  bool useHttps = botApiUrl.startsWith("https://");
+  if ((!useHttps && !botApiUrl.startsWith("http://")) ||
       !botApiUrl.endsWith("/api/index.php") ||
       botApiUrl.indexOf('?') >= 0) {
-    error = "Configure the HTTP endpoint ending in /api/index.php from the dashboard.";
+    error = "Configure an HTTP or HTTPS endpoint ending in /api/index.php from the dashboard.";
     return false;
   }
   if (strlen(BOT_KEY) < 16) {
@@ -492,14 +555,32 @@ bool botApiRequest(const char* action, const char* method, const String& body,
     return false;
   }
 
-  WiFiClient client;
+  if (useHttps && time(nullptr) < 1700000000) {
+    configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+    uint32_t syncStarted = millis();
+    while (time(nullptr) < 1700000000 && millis() - syncStarted < 10000) {
+      delay(100);
+    }
+    if (time(nullptr) < 1700000000) {
+      error = "Could not synchronize the clock for HTTPS certificate validation.";
+      return false;
+    }
+  }
 
+  WiFiClient client;
+  WiFiClientSecure secureClient;
+  if (useHttps) {
+    secureClient.setCACert(BOT_ROOT_CA);
+  }
   HTTPClient http;
   http.setConnectTimeout(5000);
   http.setTimeout(5000);
   String url = botApiUrl + "?resource=bot&action=" + action;
-  if (!http.begin(client, url)) {
-    error = "Could not initialize the HTTP request.";
+  bool initialized = useHttps
+    ? http.begin(secureClient, url)
+    : http.begin(client, url);
+  if (!initialized) {
+    error = "Could not initialize the API request.";
     return false;
   }
 
@@ -520,6 +601,20 @@ bool botApiRequest(const char* action, const char* method, const String& body,
     return false;
   }
   return true;
+}
+
+void botHeartbeatTask(void* parameter) {
+  (void)parameter;
+  for (;;) {
+    if (WiFi.isConnected()) {
+      String responseBody;
+      String error;
+      if (!botApiRequest("heartbeat", "POST", "{}", responseBody, error)) {
+        Serial.println("Bot heartbeat failed: " + error);
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(BOT_HEARTBEAT_INTERVAL_MS));
+  }
 }
 
 bool jsonIntField(const String& json, const char* key, int& value) {
@@ -1194,10 +1289,10 @@ const char webpage[] PROGMEM = R"rawliteral(
       </label>
 
       <label>
-        HTTP API endpoint
-        <input type="url" id="apiUrl" placeholder="http://host/api/index.php">
+        API endpoint
+        <input type="url" id="apiUrl" placeholder="https://host/api/index.php">
       </label>
-      <p><small>Must end with <code>/api/index.php</code>. Use only on a trusted local network. BOT_KEY is set in the firmware and <code>config/database.php</code>.</small></p>
+      <p><small>Must end with <code>/api/index.php</code>. HTTPS validates against the ISRG Root X1 CA; other certificate authorities require a firmware update. Plain HTTP sends BOT_KEY without encryption and is only for a trusted local network.</small></p>
 
       <p><small id="networkMessage"></small></p>
 
@@ -1639,13 +1734,14 @@ void setupWebServer() {
       return;
     }
     if (requestedApiUrl.length() > 255 ||
-        !requestedApiUrl.startsWith("http://") ||
+        (!requestedApiUrl.startsWith("http://") &&
+         !requestedApiUrl.startsWith("https://")) ||
         !requestedApiUrl.endsWith("/api/index.php") ||
         requestedApiUrl.indexOf('?') >= 0 ||
         requestedApiUrl.indexOf('#') >= 0 ||
         hasControlCharacters(requestedApiUrl) ||
         requestedApiUrl.indexOf(' ') >= 0) {
-      server.send(400, "text/plain", "API URL must be HTTP and end with /api/index.php.");
+      server.send(400, "text/plain", "API URL must be HTTP or HTTPS and end with /api/index.php.");
       return;
     }
 
@@ -1658,18 +1754,25 @@ void setupWebServer() {
       return;
     }
 
-    String oldSsid = wifiSsid;
-    String oldPassword = wifiPassword;
-    String oldApiUrl = botApiUrl;
-    wifiSsid = requestedSsid;
-    wifiPassword = requestedPassword;
-    botApiUrl = requestedApiUrl;
-    if (!saveNetworkSettingsToFlash()) {
-      wifiSsid = oldSsid;
-      wifiPassword = oldPassword;
-      botApiUrl = oldApiUrl;
-      server.send(500, "text/plain", "Could not save network settings to flash.");
-      return;
+    {
+      BotApiMutexGuard apiLock(botApiMutex);
+      if (!apiLock.locked()) {
+        server.send(503, "text/plain", "Could not update the network configuration.");
+        return;
+      }
+      String oldSsid = wifiSsid;
+      String oldPassword = wifiPassword;
+      String oldApiUrl = botApiUrl;
+      wifiSsid = requestedSsid;
+      wifiPassword = requestedPassword;
+      botApiUrl = requestedApiUrl;
+      if (!saveNetworkSettingsToFlash()) {
+        wifiSsid = oldSsid;
+        wifiPassword = oldPassword;
+        botApiUrl = oldApiUrl;
+        server.send(500, "text/plain", "Could not save network settings to flash.");
+        return;
+      }
     }
 
     connectStationWifi();
@@ -1845,6 +1948,10 @@ void setupWebServer() {
 
 void setup() {
   Serial.begin(115200);
+  botApiMutex = xSemaphoreCreateMutex();
+  if (botApiMutex == nullptr) {
+    Serial.println("Could not create the API request mutex; bot heartbeat is disabled.");
+  }
 
   pinMode(LEDON, OUTPUT);
   digitalWrite(LEDON, HIGH);
@@ -1882,6 +1989,14 @@ void setup() {
   Serial.println(botApiUrl);
 
   setupWebServer();
+  if (botApiMutex != nullptr) {
+    BaseType_t taskCreated = xTaskCreatePinnedToCore(
+      botHeartbeatTask, "botHeartbeat", 16384, nullptr, 1, nullptr, 0
+    );
+    if (taskCreated != pdPASS) {
+      Serial.println("Could not start the bot heartbeat task.");
+    }
+  }
 
   digitalWrite(BUZZER, HIGH);
   delay(100);

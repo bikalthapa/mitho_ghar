@@ -146,6 +146,9 @@
     .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 17px 19px; border-bottom: 1px solid var(--line); }
     .panel-head h2 { margin: 0; font-size: 15px; }
     .panel-head p { margin: 4px 0 0; color: var(--muted); font-size: 12px; }
+    .bot-status-panel { margin-bottom: 20px; }
+    .bot-status-details { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 18px; padding: 16px 19px; color: var(--muted); font-size: 12px; }
+    .bot-status-details strong { color: var(--ink); font-size: 14px; }
     .table-wrap { overflow-x: auto; }
     table { width: 100%; border-collapse: collapse; text-align: left; }
     th, td { padding: 12px 15px; border-bottom: 1px solid #eff0eb; vertical-align: middle; }
@@ -320,6 +323,8 @@
     let editResource = "";
     let editId = null;
     let toastTimer;
+    let botStatusTimer = null;
+    let botStatusRequestInFlight = false;
 
     const byId = id => document.getElementById(id);
     const escapeHtml = value => String(value ?? "").replace(/[&<>"']/g, char => ({
@@ -364,6 +369,10 @@
     }
 
     function showLogin() {
+      if (botStatusTimer !== null) {
+        clearInterval(botStatusTimer);
+        botStatusTimer = null;
+      }
       byId("dashboard").hidden = true;
       byId("loginScreen").hidden = false;
     }
@@ -434,6 +443,10 @@
     });
 
     async function showView(view) {
+      if (botStatusTimer !== null) {
+        clearInterval(botStatusTimer);
+        botStatusTimer = null;
+      }
       currentView = view;
       document.querySelectorAll(".nav-btn").forEach(button => {
         button.classList.toggle("active", button.dataset.view === view);
@@ -447,6 +460,9 @@
       try {
         if (view === "overview") {
           await renderOverview();
+          if (currentView === "overview" && botStatusTimer === null) {
+            botStatusTimer = setInterval(refreshBotStatus, 10000);
+          }
         } else if (view === "orders") {
           renderOrders(await api("orders"));
         } else if (view === "menu_items") {
@@ -465,8 +481,9 @@
     }
 
     async function renderOverview() {
-      const [orders, items, categories, tables] = await Promise.all([
-        api("orders"), api("menu_items"), api("categories"), api("dining_tables")
+      const [orders, items, categories, tables, botStatus] = await Promise.all([
+        api("orders"), api("menu_items"), api("categories"), api("dining_tables"),
+        api("bot_status").catch(error => ({ error: error.message }))
       ]);
       const pending = orders.filter(order => order.status === "pending").length;
       const cards = [
@@ -480,12 +497,71 @@
         <section class="stats">
           ${cards.map(([label, count]) => `<article class="stat-card"><div class="stat-label">${label}</div><div class="stat-number">${count}</div></article>`).join("")}
         </section>
+        <section class="panel bot-status-panel" aria-live="polite">
+          <div class="panel-head"><div><h2>Delivery bot</h2><p>Connection is based on the bot's most recent server heartbeat.</p></div><span class="pill off" id="botStatusBadge">Checking…</span></div>
+          <div class="bot-status-details"><strong id="botStatusText">Checking bot status…</strong><span id="botLastSeen">Waiting for status</span></div>
+        </section>
         <section class="panel">
           <div class="panel-head"><div><h2>Recent orders</h2><p>${tables.length} dining tables configured</p></div><button class="quiet-btn" data-go-orders type="button">View all</button></div>
           ${recent.length ? orderTable(recent, false) : '<div class="empty">No orders yet. New customer orders will show here.</div>'}
         </section>`;
+      renderBotStatus(botStatus);
       byId("content").querySelector("[data-go-orders]").addEventListener("click", () => showView("orders"));
       bindOrderStatusActions(false);
+    }
+
+    function renderBotStatus(status) {
+      const badge = byId("botStatusBadge");
+      const statusText = byId("botStatusText");
+      const lastSeen = byId("botLastSeen");
+      if (!badge || !statusText || !lastSeen) return;
+
+      badge.classList.remove("good", "off");
+      if (status.error) {
+        badge.classList.add("off");
+        badge.textContent = "Unavailable";
+        statusText.textContent = "Could not check bot status.";
+        lastSeen.textContent = status.error;
+        return;
+      }
+
+      if (status.connected) {
+        badge.classList.add("good");
+        badge.textContent = "Online";
+        statusText.textContent = "Bot is connected to the API.";
+      } else {
+        badge.classList.add("off");
+        badge.textContent = status.last_seen ? "Offline" : "Not seen yet";
+        statusText.textContent = status.last_seen
+          ? "No recent heartbeat received."
+          : "The server has not received a bot heartbeat yet.";
+      }
+
+      if (!status.last_seen) {
+        lastSeen.textContent = "Last heartbeat: never";
+      } else if (Number.isFinite(Number(status.age_seconds))) {
+        const age = Math.max(0, Number(status.age_seconds));
+        lastSeen.textContent = age < 2
+          ? "Last heartbeat: just now"
+          : `Last heartbeat: ${age} seconds ago`;
+      } else {
+        lastSeen.textContent = "Last heartbeat time is unavailable.";
+      }
+    }
+
+    async function refreshBotStatus() {
+      if (botStatusRequestInFlight || currentView !== "overview") return;
+      botStatusRequestInFlight = true;
+      try {
+        const status = await api("bot_status");
+        if (currentView === "overview") renderBotStatus(status);
+      } catch (error) {
+        if (currentView === "overview") {
+          renderBotStatus({ error: error.message });
+        }
+      } finally {
+        botStatusRequestInFlight = false;
+      }
     }
 
     function orderTable(orders, allowDelete) {

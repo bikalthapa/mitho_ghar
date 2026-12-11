@@ -123,6 +123,13 @@ try {
             )
         ");
 
+        $db->query("
+            CREATE TABLE IF NOT EXISTS bot_status (
+                id TINYINT UNSIGNED NOT NULL PRIMARY KEY,
+                last_seen DATETIME NOT NULL
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        ");
+
         $check = $db->prepare("SELECT id FROM users WHERE username = ?");
         $username = INSTALL_ADMIN_USERNAME;
         $check->bind_param('s', $username);

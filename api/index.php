@@ -411,6 +411,19 @@ try {
         requireBotKey();
         $action = $_GET['action'] ?? '';
 
+        if ($method === 'POST' && $action === 'heartbeat') {
+            if ($body !== []) {
+                apiError(422, 'Heartbeat request body must be an empty JSON object.');
+            }
+
+            $db->query("
+                INSERT INTO bot_status (id, last_seen)
+                VALUES (1, UTC_TIMESTAMP())
+                ON DUPLICATE KEY UPDATE last_seen = UTC_TIMESTAMP()
+            ");
+            success(['received' => true]);
+        }
+
         if ($method === 'GET' && $action === 'next_ready') {
             $order = $db->query("
                 SELECT o.id AS order_id, dt.table_number
@@ -470,6 +483,32 @@ try {
         }
 
         apiError(404, 'Unknown bot API action.');
+    }
+
+    if ($resource === 'bot_status') {
+        requireUser(['admin']);
+        if ($method !== 'GET') {
+            apiError(405, 'Method not allowed.');
+        }
+
+        $status = $db->query("
+            SELECT
+                DATE_FORMAT(last_seen, '%Y-%m-%dT%H:%i:%sZ') AS last_seen,
+                TIMESTAMPDIFF(SECOND, last_seen, UTC_TIMESTAMP()) AS age_seconds
+            FROM bot_status
+            WHERE id = 1
+        ")->fetch_assoc();
+
+        if (!$status) {
+            success(['connected' => false, 'last_seen' => null, 'age_seconds' => null]);
+        }
+
+        $ageSeconds = (int)$status['age_seconds'];
+        success([
+            'connected' => $ageSeconds >= 0 && $ageSeconds <= 60,
+            'last_seen' => $status['last_seen'],
+            'age_seconds' => $ageSeconds,
+        ]);
     }
 
     if ($resource === 'auth') {

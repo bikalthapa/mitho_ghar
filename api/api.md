@@ -71,13 +71,38 @@ The ESP32 robot endpoints use a shared key, not a PHP session. Set the same
 random value of at least 16 characters as `BOT_KEY` in
 `config/database.php` and the `BOT_KEY` setting in the firmware.
 
-The robot sends it in the `X-Bot-Key` header. The simple HTTP setup sends the
-key without encryption, so use it only on a trusted local network.
+The robot sends it in the `X-Bot-Key` header. HTTPS validates the server
+certificate against the ISRG Root X1 CA bundled in the firmware for the
+`mithoghar.free.je` certificate chain. A different HTTPS provider may require
+updating that trust anchor. Plain HTTP sends the key without encryption, so
+use it only on a trusted local network.
 
 | Method | URL | Purpose |
 |---|---|---|
+| `POST` | `?resource=bot&action=heartbeat` | Record that the bot can reach the API |
 | `GET` | `?resource=bot&action=next_ready` | Return the next ready order for tables T01-T04 |
 | `POST` | `?resource=bot&action=served` | Mark a delivered ready order as served |
+
+The firmware sends a heartbeat every 15 seconds while station Wi-Fi is
+connected. The admin-only `GET ?resource=bot_status` endpoint reports the bot
+as connected when its last heartbeat was received within the past 60 seconds.
+This indicates recent API reachability, not the bot's physical or motor state.
+
+Fresh installations create the `bot_status` table through `install.php`.
+For an existing installation, apply `api/migrations/20261211_bot_status.sql`
+to the configured database before using the admin status card.
+
+The admin status response has this shape:
+
+```json
+{
+  "data": {
+    "connected": true,
+    "last_seen": "2026-12-11T06:00:00Z",
+    "age_seconds": 4
+  }
+}
+```
 
 ### 2.1 Check current session
 
