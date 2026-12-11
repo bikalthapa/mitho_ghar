@@ -4,10 +4,10 @@ declare(strict_types=1);
 /**
  * Mitho Ghar - WebSocket server for the ESP32-S3 serving bot.
  *
- * Run from the command line:   BOT_TOKEN=your-long-secret php server.php
+ * Configure BOT_KEY in ../config/database.php, then run: php server.php
  * Optional env vars:           BOT_WS_HOST (default 0.0.0.0), BOT_WS_PORT (default 8080)
  *
- * Connect from the ESP32:      ws://<server-ip>:8080/?token=your-long-secret
+ * Connect from the ESP32:      ws://<server-ip>:8080/?token=your-long-key
  *
  * SERVER -> BOT
  *   {"event":"order_ready","order_id":12,"order_number":"MG-...","table_number":"T05"}
@@ -150,9 +150,9 @@ final class BotServer
         }
 
         parse_str((string)parse_url($m[1], PHP_URL_QUERY), $query);
-        $given = $headers['x-bot-token'] ?? ($query['token'] ?? '');
+        $given = $headers['x-bot-key'] ?? ($query['token'] ?? '');
         if (!is_string($given) || !hash_equals($this->token, $given)) {
-            $this->log("Rejected connection (bad token) from " . $this->peer($id));
+            $this->log("Rejected connection (bad key) from " . $this->peer($id));
             $this->httpReject($id, '401 Unauthorized');
             return;
         }
@@ -490,9 +490,9 @@ final class BotServer
     }
 }
 
-$token = getenv('BOT_TOKEN') ?: '';
+$token = BOT_KEY;
 if (strlen($token) < 16) {
-    fwrite(STDERR, "Set a BOT_TOKEN environment variable of at least 16 characters.\n");
+    fwrite(STDERR, "Set BOT_KEY to at least 16 characters in config/database.php.\n");
     exit(1);
 }
 

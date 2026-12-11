@@ -65,6 +65,20 @@ The session cookie is configured as `HttpOnly`, `SameSite=Lax`, and `Secure` whe
 | `staff` | View and update restaurant orders |
 | Unauthenticated customer | View public data, create orders, view permitted order history, and request cancellation of a pending order |
 
+### Robot API
+
+The ESP32 robot endpoints use a shared key, not a PHP session. Set the same
+random value of at least 16 characters as `BOT_KEY` in
+`config/database.php` and the `BOT_KEY` setting in the firmware.
+
+The robot sends it in the `X-Bot-Key` header. The simple HTTP setup sends the
+key without encryption, so use it only on a trusted local network.
+
+| Method | URL | Purpose |
+|---|---|---|
+| `GET` | `?resource=bot&action=next_ready` | Return the next ready order for tables T01-T04 |
+| `POST` | `?resource=bot&action=served` | Mark a delivered ready order as served |
+
 ### 2.1 Check current session
 
 **GET** `?resource=auth`

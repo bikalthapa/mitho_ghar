@@ -80,6 +80,17 @@ function requireCsrf(): void
     }
 }
 
+function requireBotKey(): void
+{
+    $given = $_SERVER['HTTP_X_BOT_KEY'] ?? '';
+    if (strlen(BOT_KEY) < 16) {
+        apiError(503, 'Set a BOT_KEY of at least 16 characters in config/database.php.');
+    }
+    if (!is_string($given) || !hash_equals(BOT_KEY, $given)) {
+        apiError(401, 'Invalid or missing bot key.');
+    }
+}
+
 function requireId(): int
 {
     $id = filter_var($_GET['id'] ?? null, FILTER_VALIDATE_INT);
@@ -395,6 +406,71 @@ try {
     $resource = $_GET['resource'] ?? '';
     $method = strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET');
     $body = in_array($method, ['POST', 'PUT', 'PATCH'], true) ? requestBody() : [];
+
+    if ($resource === 'bot') {
+        requireBotKey();
+        $action = $_GET['action'] ?? '';
+
+        if ($method === 'GET' && $action === 'next_ready') {
+            $order = $db->query("
+                SELECT o.id AS order_id, dt.table_number
+                FROM orders o
+                JOIN dining_tables dt ON dt.id = o.table_id
+                WHERE o.status = 'ready'
+                  AND dt.table_number IN ('T01', 'T02', 'T03', 'T04')
+                ORDER BY o.created_at, o.id
+                LIMIT 1
+            ")->fetch_assoc();
+
+            if ($order) {
+                $order['order_id'] = (int)$order['order_id'];
+            }
+            success($order ?: null);
+        }
+
+        if ($method === 'POST' && $action === 'served') {
+            $orderId = filter_var($body['order_id'] ?? null, FILTER_VALIDATE_INT);
+            if ($orderId === false || $orderId < 1) {
+                apiError(422, 'order_id must be a positive integer.');
+            }
+
+            $lookup = $db->prepare('SELECT status FROM orders WHERE id = ?');
+            $lookup->bind_param('i', $orderId);
+            $lookup->execute();
+            $order = $lookup->get_result()->fetch_assoc();
+            $lookup->close();
+            if (!$order) {
+                apiError(404, 'Order not found.');
+            }
+
+            if ($order['status'] === 'ready') {
+                $update = $db->prepare("
+                    UPDATE orders SET status = 'served'
+                    WHERE id = ? AND status = 'ready'
+                ");
+                $update->bind_param('i', $orderId);
+                $update->execute();
+                $changed = $update->affected_rows === 1;
+                $update->close();
+                if ($changed) {
+                    success(['order_id' => (int)$orderId, 'status' => 'served']);
+                }
+
+                $lookup = $db->prepare('SELECT status FROM orders WHERE id = ?');
+                $lookup->bind_param('i', $orderId);
+                $lookup->execute();
+                $order = $lookup->get_result()->fetch_assoc();
+                $lookup->close();
+            }
+
+            if ($order['status'] === 'served') {
+                success(['order_id' => (int)$orderId, 'status' => 'served']);
+            }
+            apiError(409, "Only ready orders can be marked served; current status is '{$order['status']}'.");
+        }
+
+        apiError(404, 'Unknown bot API action.');
+    }
 
     if ($resource === 'auth') {
         if ($method === 'GET') {

@@ -170,25 +170,11 @@ example:
 C:\xampp\php\php.exe -v
 ```
 
-### Step 2 --- Set a secret token
+### Step 2 --- Configure the shared key
 
-The token is like a password shared by the server and your robot. The
-code requires at least 16 characters.
-
-Linux/macOS:
-
-``` bash
-export BOT_TOKEN="replace-this-with-a-long-random-secret"
-```
-
-Windows PowerShell:
-
-``` powershell
-$env:BOT_TOKEN = "replace-this-with-a-long-random-secret"
-```
-
-Use your own long, random secret. Do not publish it in GitHub,
-screenshots, or public documentation.
+Set `BOT_KEY` to the same random value of at least 16 characters in
+`config/database.php` and the robot firmware. Do not publish the real key
+in GitHub, screenshots, or public documentation.
 
 ### Step 3 --- Start the server
 
@@ -214,15 +200,11 @@ Keep this terminal open. Closing it stops the WebSocket server.
 
 ### Optional server settings
 
-The script supports these environment variables:
+The script supports these optional environment variables:
 
   ------------------------------------------------------------------------
   Variable                                   Default Meaning
   --------------------- ---------------------------- ---------------------
-  `BOT_TOKEN`                             No default Required secret
-                                                     token; at least 16
-                                                     characters.
-
   `BOT_WS_HOST`                            `0.0.0.0` Network interface on
                                                      which the server
                                                      listens.
@@ -234,7 +216,6 @@ The script supports these environment variables:
 Example for PowerShell:
 
 ``` powershell
-$env:BOT_TOKEN = "your-long-secret-token"
 $env:BOT_WS_HOST = "0.0.0.0"
 $env:BOT_WS_PORT = "8080"
 C:\xampp\php\php.exe server.php
@@ -464,25 +445,25 @@ For example, if PHP is running on your computer and its LAN IP is `192.168.1.20`
 ws://192.168.1.20:8080/
 ```
 
-The server authenticates the client using a token. You can provide the token in either of these ways.
+The server authenticates the client using `BOT_KEY`. You can provide the key in either of these ways.
 
-**Option A — token in the URL (the format used in the code comments):**
+**Option A — key in the URL (the existing query parameter is named `token`):**
 
 ```text
-ws://192.168.1.20:8080/?token=YOUR_LONG_SECRET_TOKEN
+ws://192.168.1.20:8080/?token=YOUR_LONG_SECRET_KEY
 ```
 
-**Option B — token in a request header:**
+**Option B — key in a request header:**
 
 ```text
 URL: ws://192.168.1.20:8080/
 Header:
-X-Bot-Token: YOUR_LONG_SECRET_TOKEN
+X-Bot-Key: YOUR_LONG_SECRET_KEY
 ```
 
-The PHP code checks `X-Bot-Token` first. If that header is not provided, it checks the `token` query parameter.
+The PHP code checks `X-Bot-Key` first. If that header is not provided, it checks the `token` query parameter.
 
-Replace the example IP and token with your actual values. Do not share your real token or commit it to a public Git repository.
+Replace the example IP and key with your actual values. Do not share your real key or commit it to a public Git repository.
 
 **Important distinction:** this server does not currently provide REST/HTTP endpoints such as `GET /api/orders` or `POST /api/served`. It provides one WebSocket endpoint. `get_ready`, `mark_served`, and `ping` are **JSON actions sent through that open WebSocket connection**, not separate URLs.
 
@@ -496,7 +477,7 @@ The code currently accepts a WebSocket handshake on a GET request and does not r
 4. Enter the WebSocket URL, for example:
 
    ```text
-   ws://192.168.1.20:8080/?token=YOUR_LONG_SECRET_TOKEN
+   ws://192.168.1.20:8080/?token=YOUR_LONG_SECRET_KEY
    ```
 
 5. Click **Connect**.
@@ -508,12 +489,12 @@ The code currently accepts a WebSocket handshake on a GET request and does not r
 
 7. Use the message composer to send the JSON examples below. Select/send them as text if Postman asks for a message type.
 
-If you use the header method instead, keep the URL as `ws://192.168.1.20:8080/`, open the request's **Headers** section, and add `X-Bot-Token` with your secret as its value before connecting.
+If you use the header method instead, keep the URL as `ws://192.168.1.20:8080/`, open the request's **Headers** section, and add `X-Bot-Key` with your secret as its value before connecting.
 
 If Postman and PHP are running on the same computer, you can test with:
 
 ```text
-ws://127.0.0.1:8080/?token=YOUR_LONG_SECRET_TOKEN
+ws://127.0.0.1:8080/?token=YOUR_LONG_SECRET_KEY
 ```
 
 For an ESP32 on Wi-Fi, use the computer's LAN IP instead of `127.0.0.1`.
@@ -689,18 +670,18 @@ Expected response:
 }
 ```
 
-### 8.9 Test 7 — wrong token
+### 8.9 Test 7 — wrong key
 
 1. Disconnect the current Postman connection.
-2. Change the token in the URL to an incorrect value, or set an incorrect `X-Bot-Token` header.
+2. Change the key in the URL to an incorrect value, or set an incorrect `X-Bot-Key` header.
 3. Try to connect again.
 
 Expected result:
 
 - Postman should fail to establish the WebSocket connection (the server responds with `401 Unauthorized`).
-- The PHP terminal should log a rejected connection due to a bad token.
+- The PHP terminal should log a rejected connection due to a bad key.
 
-After this test, restore the correct token.
+After this test, restore the correct key.
 
 ### 8.10 Suggested Postman test order
 
@@ -938,7 +919,7 @@ Test the system in this order:
     function.
 -   [ ] Confirm the `orders` and `dining_tables` tables and columns
     match the SQL in the server.
--   [ ] Set `BOT_TOKEN` to a secret of at least 16 characters.
+-   [ ] Set matching `BOT_KEY` values in `config/database.php` and the firmware.
 -   [ ] Start `server.php` and confirm it says it is listening.
 -   [ ] Allow TCP port `8080` through the computer firewall.
 -   [ ] Connect the ESP32 to the correct server IP and port.
@@ -1008,8 +989,8 @@ separately.
   -----------------------------------------------------------------------
   Problem                             Things to check
   ----------------------------------- -----------------------------------
-  `Set a BOT_TOKEN...`                Set the `BOT_TOKEN` environment
-                                      variable before starting PHP.
+  `Set BOT_KEY...`                    Set matching `BOT_KEY` values in
+                                      `config/database.php` and the firmware.
 
   `Cannot listen on ...`              The port may already be in use, or
                                       PHP may not have permission to bind
@@ -1019,8 +1000,8 @@ separately.
                                       network, firewall, and router
                                       client isolation.
 
-  `Rejected connection (bad token)`   The ESP32 token must exactly match
-                                      the server token.
+  `Rejected connection (bad key)`     The ESP32 key must exactly match
+                                      `BOT_KEY` in `config/database.php`.
 
   Connected but no orders arrive      Check that the database status is
                                       exactly `ready` and that the SQL

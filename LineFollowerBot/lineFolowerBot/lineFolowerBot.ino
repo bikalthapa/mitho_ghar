@@ -1,6 +1,6 @@
 /*
   ESP32-S3 LINE FOLLOWER
-  QTR-8RC + L298N + WiFi Access Point + Permanent Flash Storage
+  QTR-8RC + L298N + WiFi Access Point/Station + Permanent Flash Storage
   + Dead-End 360° Line Search + Marker-Count Table Delivery
   + Sensor-based U-turn (spins until the return line is found)
 
@@ -9,12 +9,17 @@
   Dashboard: http://192.168.4.1
   WiFi: LineBot-Setup
   Password: 12345678
+
+  Configure station Wi-Fi and the HTTP API endpoint from the dashboard.
+  Set BOT_KEY below to the same value configured in config/database.php.
 */
 
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WebServer.h>
 #include <Preferences.h>
+#include <WiFiClient.h>
+#include <HTTPClient.h>
 
 // =================================================
 // 1. PIN CONFIGURATION
@@ -45,6 +50,12 @@ const uint8_t sensorPins[SENSOR_COUNT] = {
 
 #define WIFI_NAME "LineBot-Setup"
 #define WIFI_PASS "12345678"
+
+// Configure the station Wi-Fi and HTTP API from the dashboard's AP network panel.
+String wifiSsid;
+String wifiPassword;
+String botApiUrl;
+const char BOT_KEY[] = "a1b2c3d4e5f6g7h8"; // must match config/database.php
 
 #define SENSOR_TIMEOUT 2500
 #define MIN_RANGE 100
@@ -165,10 +176,17 @@ uint32_t calibrationStart = 0;
 bool lastButton = HIGH;
 uint32_t buttonTime = 0;
 
+int activeOrderId = 0;
+bool orderServePending = false;
+uint32_t lastOrderRetry = 0;
+uint32_t lastWiFiRetry = 0;
+String startError;
+
 // Forward declarations for motor helpers used in calibration
 void drive(int left, int right);
 void stopMotors();
 void stopBot();
+bool startBot();
 
 // =================================================
 // 4. PERMANENT STORAGE (NVS / PREFERENCES)
@@ -200,8 +218,29 @@ void saveSettingsToFlash() {
   Serial.println("Route, PID & motor settings saved to flash.");
 }
 
+bool saveNetworkSettingsToFlash() {
+  if (!prefs.begin(NVS_NAMESPACE, false)) return false;
+  bool saved = prefs.putString("wifiSsid", wifiSsid) > 0;
+  bool passwordSaved = wifiPassword.length() > 0
+    ? prefs.putString("wifiPass", wifiPassword) > 0
+    : (prefs.remove("wifiPass") || !prefs.isKey("wifiPass"));
+  saved = passwordSaved && saved;
+  saved = (prefs.putString("apiUrl", botApiUrl) > 0) && saved;
+  prefs.remove("apiToken");
+  prefs.remove("rootCa");
+  prefs.end();
+  if (saved) {
+    Serial.println("Wi-Fi and API settings saved to flash.");
+  }
+  return saved;
+}
+
 void loadAllFromFlash() {
   prefs.begin(NVS_NAMESPACE, true);
+
+  wifiSsid = prefs.getString("wifiSsid", "");
+  wifiPassword = prefs.getString("wifiPass", "");
+  botApiUrl = prefs.getString("apiUrl", "");
 
   Kp = prefs.getFloat("kp", Kp);
   Ki = prefs.getFloat("ki", Ki);
@@ -240,6 +279,11 @@ void loadAllFromFlash() {
   }
 
   prefs.end();
+  if (prefs.begin(NVS_NAMESPACE, false)) {
+    prefs.remove("apiToken");
+    prefs.remove("rootCa");
+    prefs.end();
+  }
   Serial.println("All stored parameters loaded.");
 }
 
@@ -431,8 +475,153 @@ void brakeMotors() {
 // 9. START / STOP
 // =================================================
 
-void startBot() {
-  if (!calibrated || calibrating || running) return;
+bool botApiRequest(const char* action, const char* method, const String& body,
+                   String& responseBody, String& error) {
+  if (!WiFi.isConnected()) {
+    error = "Station Wi-Fi is not connected.";
+    return false;
+  }
+  if (!botApiUrl.startsWith("http://") ||
+      !botApiUrl.endsWith("/api/index.php") ||
+      botApiUrl.indexOf('?') >= 0) {
+    error = "Configure the HTTP endpoint ending in /api/index.php from the dashboard.";
+    return false;
+  }
+  if (strlen(BOT_KEY) < 16) {
+    error = "Set the same 16+ character BOT_KEY in the firmware and config/database.php.";
+    return false;
+  }
+
+  WiFiClient client;
+
+  HTTPClient http;
+  http.setConnectTimeout(5000);
+  http.setTimeout(5000);
+  String url = botApiUrl + "?resource=bot&action=" + action;
+  if (!http.begin(client, url)) {
+    error = "Could not initialize the HTTP request.";
+    return false;
+  }
+
+  http.addHeader("Accept", "application/json");
+  http.addHeader("X-Bot-Key", BOT_KEY);
+  int statusCode;
+  if (strcmp(method, "POST") == 0) {
+    http.addHeader("Content-Type", "application/json");
+    statusCode = http.POST(body);
+  } else {
+    statusCode = http.GET();
+  }
+
+  responseBody = http.getString();
+  http.end();
+  if (statusCode < 200 || statusCode >= 300) {
+    error = "API HTTP " + String(statusCode) + ": " + responseBody;
+    return false;
+  }
+  return true;
+}
+
+bool jsonIntField(const String& json, const char* key, int& value) {
+  String marker = "\"" + String(key) + "\":";
+  int start = json.indexOf(marker);
+  if (start < 0) return false;
+  start += marker.length();
+  while (start < (int)json.length() && isspace(json[start])) start++;
+
+  int end = start;
+  while (end < (int)json.length() && isDigit(json[end])) end++;
+  if (end == start) return false;
+
+  value = json.substring(start, end).toInt();
+  return value > 0;
+}
+
+bool jsonStringField(const String& json, const char* key, String& value) {
+  String marker = "\"" + String(key) + "\":";
+  int start = json.indexOf(marker);
+  if (start < 0) return false;
+  start += marker.length();
+  while (start < (int)json.length() && isspace(json[start])) start++;
+  if (start >= (int)json.length() || json[start] != '"') return false;
+
+  int end = json.indexOf('"', start + 1);
+  if (end < 0) return false;
+  value = json.substring(start + 1, end);
+  return true;
+}
+
+bool fetchNextReadyOrder(int& orderId, int& destination, String& error) {
+  String responseBody;
+  if (!botApiRequest("next_ready", "GET", "", responseBody, error)) {
+    return false;
+  }
+  if (responseBody.indexOf("\"data\":null") >= 0) {
+    error = "No ready orders for supported tables T01-T04.";
+    return false;
+  }
+
+  String tableNumber;
+  if (!jsonIntField(responseBody, "order_id", orderId) ||
+      !jsonStringField(responseBody, "table_number", tableNumber) ||
+      tableNumber.length() != 3 || tableNumber[0] != 'T') {
+    error = "The API returned an invalid ready-order response.";
+    return false;
+  }
+
+  destination = tableNumber.substring(1).toInt();
+  if (destination < 1 || destination > MAX_TABLES ||
+      !isDigit(tableNumber[1]) || !isDigit(tableNumber[2])) {
+    error = "The ready order table is outside the robot's T01-T04 route.";
+    return false;
+  }
+  return true;
+}
+
+bool markActiveOrderServed(String& error) {
+  if (activeOrderId < 1) {
+    orderServePending = false;
+    return true;
+  }
+
+  String responseBody;
+  String body = "{\"order_id\":" + String(activeOrderId) + "}";
+  if (!botApiRequest("served", "POST", body, responseBody, error)) {
+    return false;
+  }
+
+  int servedOrderId = 0;
+  if (!jsonIntField(responseBody, "order_id", servedOrderId) ||
+      servedOrderId != activeOrderId) {
+    error = "The API response did not confirm the served order.";
+    return false;
+  }
+
+  Serial.printf("Order %d marked served through HTTP API.\n", activeOrderId);
+  activeOrderId = 0;
+  orderServePending = false;
+  return true;
+}
+
+bool startBot() {
+  if (running) return true;
+  if (!calibrated || calibrating) {
+    startError = "Calibrate the sensors before starting a delivery.";
+    return false;
+  }
+  if (orderServePending) {
+    startError = "The previous order still needs a served-status update.";
+    return false;
+  }
+
+  int selectedOrderId = 0;
+  int selectedDestination = 0;
+  if (!fetchNextReadyOrder(selectedOrderId, selectedDestination, startError)) {
+    Serial.println("Robot start blocked: " + startError);
+    return false;
+  }
+  activeOrderId = selectedOrderId;
+  targetMarkerCount = selectedDestination;
 
   integral = 0;
   lastError = 0;
@@ -455,7 +644,9 @@ void startBot() {
 
   running = true;
 
-  Serial.println("Robot started.");
+  Serial.printf("Robot started for order %d, destination T%02d.\n",
+                activeOrderId, targetMarkerCount);
+  return true;
 }
 
 void stopBot() {
@@ -661,8 +852,16 @@ void followLine() {
         if (markersPassed >= targetMarkerCount) {
           missionState = MISSION_WAITING_RETURN;
           stopMotors();
+          orderServePending = activeOrderId > 0;
+          lastOrderRetry = now;
 
           Serial.println("Destination reached. Waiting for return command.");
+          if (orderServePending) {
+            String error;
+            if (!markActiveOrderServed(error)) {
+              Serial.println("Could not update order status: " + error);
+            }
+          }
 
           digitalWrite(BUZZER, HIGH);
           delay(120);
@@ -820,7 +1019,9 @@ void buttonTask() {
         if (running) {
           stopBot();
         } else {
-          startBot();
+          if (!startBot()) {
+            Serial.println("Robot start blocked: " + startError);
+          }
         }
       }
     }
@@ -876,11 +1077,30 @@ const char webpage[] PROGMEM = R"rawliteral(
     .red { background: #dc2626; }
     .orange { background: #d97706; }
 
-    input[type=number] {
+    input[type=number],
+    input[type=text],
+    input[type=password],
+    input[type=url] {
       width: 95px;
       padding: 7px;
       border-radius: 5px;
       border: 0;
+    }
+
+    input[type=text],
+    input[type=password],
+    input[type=url] {
+      width: 62%;
+    }
+
+    textarea {
+      box-sizing: border-box;
+      width: 100%;
+      min-height: 150px;
+      padding: 8px;
+      border: 0;
+      border-radius: 5px;
+      font-family: monospace;
     }
 
     label {
@@ -946,6 +1166,43 @@ const char webpage[] PROGMEM = R"rawliteral(
 
       <button class="orange" id="returnBtn" onclick="returnToKitchen()" hidden>
         Return to Kitchen
+      </button>
+
+    </div>
+
+    <div class="card">
+
+      <h3>Wi-Fi & API Configuration</h3>
+
+      <label>
+        Wi-Fi SSID
+        <input type="text" id="wifiSsid" maxlength="32" autocomplete="off">
+      </label>
+
+      <label>
+        Wi-Fi password
+        <input type="password" id="wifiPassword" maxlength="63" autocomplete="new-password">
+      </label>
+      <p><small>
+      Leave the password blank to keep the saved password for the same SSID.
+      Select open Wi-Fi to clear it or connect to a network without a password.
+      </small></p>
+
+      <label>
+        <span>Use an open Wi-Fi network</span>
+        <input type="checkbox" id="openNetwork">
+      </label>
+
+      <label>
+        HTTP API endpoint
+        <input type="url" id="apiUrl" placeholder="http://host/api/index.php">
+      </label>
+      <p><small>Must end with <code>/api/index.php</code>. Use only on a trusted local network. BOT_KEY is set in the firmware and <code>config/database.php</code>.</small></p>
+
+      <p><small id="networkMessage"></small></p>
+
+      <button class="green" onclick="saveNetworkConfiguration()">
+        Save Network Settings
       </button>
 
     </div>
@@ -1065,22 +1322,22 @@ const char webpage[] PROGMEM = R"rawliteral(
       let pollingTimer = null;
       let robotRunning = false;
 
-      async function request(url) {
+      const request = async (url) => {
         try {
           const response = await fetch(url);
           return await response.text();
         } catch (e) {
           console.error(e);
         }
-      }
+      };
 
-      async function calibrateRobot() {
+      const calibrateRobot = async () => {
         await request('/calibrate');
         robotRunning = false;
         startLiveUpdates();
-      }
+      };
 
-      function updateRouteStatus(s) {
+      const updateRouteStatus = (s) => {
         $('route').textContent =
           s.waitingForReturn ? 'AT TABLE - WAITING' :
           s.returning ? 'RETURNING TO KITCHEN' :
@@ -1089,9 +1346,51 @@ const char webpage[] PROGMEM = R"rawliteral(
         $('returnBtn').hidden = !s.waitingForReturn;
         $('target').disabled = s.running;
         $('turnMs').disabled = s.running;
-      }
+      };
 
-      async function returnToKitchen() {
+      const loadNetworkSettings = async () => {
+        try {
+          const response = await fetch('/network');
+          if (!response.ok) throw new Error(await response.text());
+          const settings = await response.json();
+          $('wifiSsid').value = settings.ssid;
+          $('apiUrl').value = settings.apiUrl;
+          $('networkMessage').textContent = settings.wifiConnected
+            ? 'Station Wi-Fi connected.'
+            : 'Station Wi-Fi disconnected. The setup access point remains available.';
+        } catch (e) {
+          console.error(e);
+          $('networkMessage').textContent = e.message || 'Could not load network settings.';
+        }
+      };
+
+      const saveNetworkConfiguration = async () => {
+        const params = new URLSearchParams({
+          ssid: $('wifiSsid').value,
+          password: $('wifiPassword').value,
+          openNetwork: $('openNetwork').checked ? '1' : '0',
+          apiUrl: $('apiUrl').value
+        });
+
+        try {
+          const response = await fetch('/network', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: params.toString()
+          });
+          const message = await response.text();
+          if (!response.ok) throw new Error(message);
+          $('wifiPassword').value = '';
+          $('openNetwork').checked = false;
+          await loadNetworkSettings();
+          $('networkMessage').textContent = message;
+        } catch (e) {
+          console.error(e);
+          $('networkMessage').textContent = e.message || 'Could not save network settings.';
+        }
+      };
+
+      const returnToKitchen = async () => {
         try {
           const response = await fetch('/return');
           if (!response.ok) {
@@ -1101,9 +1400,9 @@ const char webpage[] PROGMEM = R"rawliteral(
           console.error(e);
           alert(e.message || 'Could not start the return trip.');
         }
-      }
+      };
 
-      async function loadInitialSettings() {
+      const loadInitialSettings = async () => {
         try {
           let s = await (await fetch('/status')).json();
 
@@ -1137,9 +1436,9 @@ const char webpage[] PROGMEM = R"rawliteral(
         } catch(e) {
           console.error(e);
         }
-      }
+      };
 
-      async function apply() {
+      const apply = async () => {
         let params = new URLSearchParams({
           kp: $('kp').value,
           ki: $('ki').value,
@@ -1168,43 +1467,49 @@ const char webpage[] PROGMEM = R"rawliteral(
           console.error(e);
           alert(e.message || 'Settings could not be saved.');
         }
-      }
+      };
 
-      async function startRobot() {
-        await request('/start');
-        let s = await (await fetch('/status')).json();
-        robotRunning = s.running;
-        if (robotRunning) {
-          startLiveUpdates();
+      const startRobot = async () => {
+        try {
+          const response = await fetch('/start');
+          const message = await response.text();
+          if (!response.ok) throw new Error(message);
+          let s = await (await fetch('/status')).json();
+          robotRunning = s.running;
+          if (robotRunning) {
+            startLiveUpdates();
+          }
+          updateRouteStatus(s);
+          $('status').textContent =
+            robotRunning ? 'RUNNING' : 'STOPPED';
+        } catch (e) {
+          alert(e.message || 'No ready order could be started.');
         }
-        updateRouteStatus(s);
-        $('status').textContent =
-          robotRunning ? 'RUNNING' : 'STOPPED';
-      }
+      };
 
-      async function stopRobot() {
+      const stopRobot = async () => {
         await request('/stop');
         robotRunning = false;
         stopLiveUpdates();
         $('status').textContent = 'STOPPED';
         $('route').textContent = 'IDLE';
         $('returnBtn').hidden = true;
-      }
+      };
 
-      function startLiveUpdates() {
+      const startLiveUpdates = () => {
         if (pollingTimer !== null) return;
         updateLiveData();
         pollingTimer = setInterval(updateLiveData, 200);
-      }
+      };
 
-      function stopLiveUpdates() {
+      const stopLiveUpdates = () => {
         if (pollingTimer !== null) {
           clearInterval(pollingTimer);
           pollingTimer = null;
         }
-      }
+      };
 
-      async function updateLiveData() {
+      const updateLiveData = async () => {
         try {
           let response = await fetch('/status');
           let s = await response.json();
@@ -1238,9 +1543,10 @@ const char webpage[] PROGMEM = R"rawliteral(
         } catch(e) {
           console.error(e);
         }
-      }
+      };
 
       loadInitialSettings();
+      loadNetworkSettings();
 
     </script>
 
@@ -1248,6 +1554,51 @@ const char webpage[] PROGMEM = R"rawliteral(
     </html>
 
     )rawliteral";
+
+String escapeJson(const String& value) {
+  String escaped;
+  for (size_t i = 0; i < value.length(); i++) {
+    char c = value[i];
+    switch (c) {
+      case '"': escaped += "\\\""; break;
+      case '\\': escaped += "\\\\"; break;
+      case '\b': escaped += "\\b"; break;
+      case '\f': escaped += "\\f"; break;
+      case '\n': escaped += "\\n"; break;
+      case '\r': escaped += "\\r"; break;
+      case '\t': escaped += "\\t"; break;
+      default:
+        if ((uint8_t)c < 0x20) {
+          char escapedControl[7];
+          snprintf(escapedControl, sizeof(escapedControl), "\\u%04x", (uint8_t)c);
+          escaped += escapedControl;
+        } else {
+          escaped += c;
+        }
+    }
+  }
+  return escaped;
+}
+
+bool hasControlCharacters(const String& value) {
+  for (size_t i = 0; i < value.length(); i++) {
+    uint8_t c = (uint8_t)value[i];
+    if (c < 0x20 || c == 0x7f) return true;
+  }
+  return false;
+}
+
+void connectStationWifi() {
+  WiFi.disconnect(false, false);
+  if (wifiSsid.length() == 0) {
+    Serial.println("Station Wi-Fi is not configured; dashboard AP remains available.");
+    return;
+  }
+
+  WiFi.begin(wifiSsid.c_str(), wifiPassword.c_str());
+  Serial.print("Connecting to station Wi-Fi: ");
+  Serial.println(wifiSsid);
+}
 
 // =================================================
 // 13. WEB SERVER HANDLERS
@@ -1259,9 +1610,78 @@ void setupWebServer() {
     server.send_P(200, "text/html", webpage);
   });
 
+  server.on("/network", HTTP_GET, []() {
+    String json = "{\"ssid\":\"" + escapeJson(wifiSsid) +
+      "\",\"apiUrl\":\"" + escapeJson(botApiUrl) +
+      "\",\"wifiConnected\":" + String(WiFi.isConnected() ? "true" : "false") + "}";
+    server.send(200, "application/json", json);
+  });
+
+  server.on("/network", HTTP_POST, []() {
+    if (running || calibrating) {
+      server.send(409, "text/plain", "Stop the robot before changing network settings.");
+      return;
+    }
+    if (!server.hasArg("ssid") || !server.hasArg("password") ||
+        !server.hasArg("openNetwork") || !server.hasArg("apiUrl")) {
+      server.send(400, "text/plain", "Wi-Fi and API fields are required.");
+      return;
+    }
+
+    String requestedSsid = server.arg("ssid");
+    String requestedPassword = server.arg("password");
+    String requestedApiUrl = server.arg("apiUrl");
+    bool openNetwork = server.arg("openNetwork") == "1";
+
+    if (requestedSsid.length() == 0 || requestedSsid.length() > 32 ||
+        hasControlCharacters(requestedSsid)) {
+      server.send(400, "text/plain", "Wi-Fi SSID must contain 1 to 32 printable bytes.");
+      return;
+    }
+    if (requestedApiUrl.length() > 255 ||
+        !requestedApiUrl.startsWith("http://") ||
+        !requestedApiUrl.endsWith("/api/index.php") ||
+        requestedApiUrl.indexOf('?') >= 0 ||
+        requestedApiUrl.indexOf('#') >= 0 ||
+        hasControlCharacters(requestedApiUrl) ||
+        requestedApiUrl.indexOf(' ') >= 0) {
+      server.send(400, "text/plain", "API URL must be HTTP and end with /api/index.php.");
+      return;
+    }
+
+    if (openNetwork) {
+      requestedPassword = "";
+    } else if (requestedPassword.length() == 0 && requestedSsid == wifiSsid) {
+      requestedPassword = wifiPassword;
+    } else if (requestedPassword.length() < 8 || requestedPassword.length() > 63) {
+      server.send(400, "text/plain", "Enter a Wi-Fi password of 8 to 63 characters, or select open Wi-Fi.");
+      return;
+    }
+
+    String oldSsid = wifiSsid;
+    String oldPassword = wifiPassword;
+    String oldApiUrl = botApiUrl;
+    wifiSsid = requestedSsid;
+    wifiPassword = requestedPassword;
+    botApiUrl = requestedApiUrl;
+    if (!saveNetworkSettingsToFlash()) {
+      wifiSsid = oldSsid;
+      wifiPassword = oldPassword;
+      botApiUrl = oldApiUrl;
+      server.send(500, "text/plain", "Could not save network settings to flash.");
+      return;
+    }
+
+    connectStationWifi();
+    server.send(200, "text/plain", "Settings saved. Station Wi-Fi is reconnecting.");
+  });
+
   server.on("/start", []() {
-    startBot();
-    server.send(200, "text/plain", "OK");
+    if (!startBot()) {
+      server.send(503, "text/plain", startError);
+      return;
+    }
+    server.send(200, "text/plain", "Delivery started.");
   });
 
   server.on("/stop", []() {
@@ -1372,6 +1792,9 @@ void setupWebServer() {
     json += "\"running\":" + String(running ? "true" : "false");
     json += ",\"calibrating\":" + String(calibrating ? "true" : "false");
     json += ",\"calibrated\":" + String(calibrated ? "true" : "false");
+    json += ",\"orderId\":" + String(activeOrderId);
+    json += ",\"orderUpdatePending\":" + String(orderServePending ? "true" : "false");
+    json += ",\"wifiConnected\":" + String(WiFi.isConnected() ? "true" : "false");
     json += ",\"target\":" + String(targetMarkerCount);
     json += ",\"markers\":" + String(missionState == MISSION_RETURNING || missionState == MISSION_KITCHEN_TURNING ? returnMarkersSeen : markersPassed);
     json += ",\"turnMs\":" + String(turnaroundTime);
@@ -1443,8 +1866,9 @@ void setup() {
 
   loadAllFromFlash();
 
-  WiFi.mode(WIFI_AP);
+  WiFi.mode(WIFI_AP_STA);
   WiFi.softAP(WIFI_NAME, WIFI_PASS, 1, 0, 4);
+  connectStationWifi();
 
   Serial.println();
   Serial.println("LineBot Started");
@@ -1454,6 +1878,8 @@ void setup() {
   Serial.println(WIFI_NAME);
   Serial.print("Dashboard: http://");
   Serial.println(WiFi.softAPIP());
+  Serial.print("API endpoint: ");
+  Serial.println(botApiUrl);
 
   setupWebServer();
 
@@ -1493,6 +1919,23 @@ void loop() {
   }
 
   server.handleClient();
+
+  uint32_t now = millis();
+  if (wifiSsid.length() > 0 && !WiFi.isConnected() &&
+      now - lastWiFiRetry >= 15000) {
+    lastWiFiRetry = now;
+    WiFi.reconnect();
+  }
+
+  if (orderServePending &&
+      (missionState == MISSION_WAITING_RETURN || !running) &&
+      now - lastOrderRetry >= 15000) {
+    lastOrderRetry = now;
+    String error;
+    if (!markActiveOrderServed(error)) {
+      Serial.println("Retrying served-status update failed: " + error);
+    }
+  }
 
   buttonTask();
 
