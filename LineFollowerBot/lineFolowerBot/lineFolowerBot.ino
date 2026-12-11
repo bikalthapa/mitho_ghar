@@ -137,7 +137,9 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
 #define NVS_NAMESPACE "linebot"
 #define BOT_HEARTBEAT_INTERVAL_MS 15000
 
-#define FW_VERSION "arena-5-markers v10 (API heartbeat + HTTPS)"
+const char BOT_API_PATH[] = "/api/index.php";
+
+#define FW_VERSION "arena-5-markers v11 (base API URL + heartbeat + HTTPS)"
 
 // Motor PWM frequency. 10 kHz gives the L298N better low-speed torque than 20 kHz.
 // If the motors whine, raise the U-turn speed in the dashboard.
@@ -532,6 +534,25 @@ class BotApiMutexGuard {
   bool locked_;
 };
 
+String botApiBaseUrl(const String& configuredUrl) {
+  String baseUrl = configuredUrl;
+  while (baseUrl.endsWith("/")) {
+    baseUrl.remove(baseUrl.length() - 1);
+  }
+  if (baseUrl.endsWith(BOT_API_PATH)) {
+    baseUrl.remove(baseUrl.length() - strlen(BOT_API_PATH));
+  }
+  while (baseUrl.endsWith("/")) {
+    baseUrl.remove(baseUrl.length() - 1);
+  }
+  return baseUrl;
+}
+
+String botApiEndpointUrl(const String& configuredUrl) {
+  String baseUrl = botApiBaseUrl(configuredUrl);
+  return baseUrl.length() == 0 ? "" : baseUrl + BOT_API_PATH;
+}
+
 bool botApiRequest(const char* action, const char* method, const String& body,
                    String& responseBody, String& error) {
   if (!WiFi.isConnected()) {
@@ -543,11 +564,12 @@ bool botApiRequest(const char* action, const char* method, const String& body,
     error = "Could not lock the API connection.";
     return false;
   }
-  bool useHttps = botApiUrl.startsWith("https://");
-  if ((!useHttps && !botApiUrl.startsWith("http://")) ||
-      !botApiUrl.endsWith("/api/index.php") ||
+  String endpointUrl = botApiEndpointUrl(botApiUrl);
+  bool useHttps = endpointUrl.startsWith("https://");
+  if ((!useHttps && !endpointUrl.startsWith("http://")) ||
+      endpointUrl.length() > 255 ||
       botApiUrl.indexOf('?') >= 0) {
-    error = "Configure an HTTP or HTTPS endpoint ending in /api/index.php from the dashboard.";
+    error = "Configure a valid HTTP or HTTPS API base URL from the dashboard.";
     return false;
   }
   if (strlen(BOT_KEY) < 16) {
@@ -575,7 +597,7 @@ bool botApiRequest(const char* action, const char* method, const String& body,
   HTTPClient http;
   http.setConnectTimeout(5000);
   http.setTimeout(5000);
-  String url = botApiUrl + "?resource=bot&action=" + action;
+  String url = endpointUrl + "?resource=bot&action=" + action;
   bool initialized = useHttps
     ? http.begin(secureClient, url)
     : http.begin(client, url);
@@ -617,12 +639,22 @@ void botHeartbeatTask(void* parameter) {
   }
 }
 
+bool jsonFieldValueStart(const String& json, const char* key, int& valueStart) {
+  String marker = "\"" + String(key) + "\"";
+  int keyStart = json.indexOf(marker);
+  if (keyStart < 0) return false;
+
+  int colon = keyStart + marker.length();
+  while (colon < (int)json.length() && isspace(json[colon])) colon++;
+  if (colon >= (int)json.length() || json[colon] != ':') return false;
+  valueStart = colon + 1;
+  while (valueStart < (int)json.length() && isspace(json[valueStart])) valueStart++;
+  return valueStart < (int)json.length();
+}
+
 bool jsonIntField(const String& json, const char* key, int& value) {
-  String marker = "\"" + String(key) + "\":";
-  int start = json.indexOf(marker);
-  if (start < 0) return false;
-  start += marker.length();
-  while (start < (int)json.length() && isspace(json[start])) start++;
+  int start = 0;
+  if (!jsonFieldValueStart(json, key, start)) return false;
 
   int end = start;
   while (end < (int)json.length() && isDigit(json[end])) end++;
@@ -633,15 +665,20 @@ bool jsonIntField(const String& json, const char* key, int& value) {
 }
 
 bool jsonStringField(const String& json, const char* key, String& value) {
-  String marker = "\"" + String(key) + "\":";
-  int start = json.indexOf(marker);
-  if (start < 0) return false;
-  start += marker.length();
-  while (start < (int)json.length() && isspace(json[start])) start++;
+  int start = 0;
+  if (!jsonFieldValueStart(json, key, start)) return false;
   if (start >= (int)json.length() || json[start] != '"') return false;
 
-  int end = json.indexOf('"', start + 1);
-  if (end < 0) return false;
+  int end = start + 1;
+  while (end < (int)json.length()) {
+    if (json[end] == '\\') {
+      end += 2;
+      continue;
+    }
+    if (json[end] == '"') break;
+    end++;
+  }
+  if (end >= (int)json.length()) return false;
   value = json.substring(start + 1, end);
   return true;
 }
@@ -651,7 +688,9 @@ bool fetchNextReadyOrder(int& orderId, int& destination, String& error) {
   if (!botApiRequest("next_ready", "GET", "", responseBody, error)) {
     return false;
   }
-  if (responseBody.indexOf("\"data\":null") >= 0) {
+  int dataStart = 0;
+  if (jsonFieldValueStart(responseBody, "data", dataStart) &&
+      responseBody.substring(dataStart, dataStart + 4) == "null") {
     error = "No ready orders for supported tables T01-T04.";
     return false;
   }
@@ -660,7 +699,10 @@ bool fetchNextReadyOrder(int& orderId, int& destination, String& error) {
   if (!jsonIntField(responseBody, "order_id", orderId) ||
       !jsonStringField(responseBody, "table_number", tableNumber) ||
       tableNumber.length() != 3 || tableNumber[0] != 'T') {
-    error = "The API returned an invalid ready-order response.";
+    String responsePreview = responseBody;
+    if (responsePreview.length() > 256) responsePreview = responsePreview.substring(0, 256);
+    Serial.println("Unexpected ready-order API response: " + responsePreview);
+    error = "Expected order_id and table_number in the API response; see Serial Monitor for the response.";
     return false;
   }
 
@@ -1290,9 +1332,9 @@ const char webpage[] PROGMEM = R"rawliteral(
 
       <label>
         API endpoint
-        <input type="url" id="apiUrl" placeholder="https://host/api/index.php">
+        <input type="url" id="apiUrl" placeholder="https://host">
       </label>
-      <p><small>Must end with <code>/api/index.php</code>. HTTPS validates against the ISRG Root X1 CA; other certificate authorities require a firmware update. Plain HTTP sends BOT_KEY without encryption and is only for a trusted local network.</small></p>
+      <p><small>Enter the site base URL; <code>/api/index.php</code> is added automatically. HTTPS validates against the ISRG Root X1 CA; other certificate authorities require a firmware update. Plain HTTP sends BOT_KEY without encryption and is only for a trusted local network.</small></p>
 
       <p><small id="networkMessage"></small></p>
 
@@ -1706,8 +1748,9 @@ void setupWebServer() {
   });
 
   server.on("/network", HTTP_GET, []() {
+    String apiBaseUrl = botApiBaseUrl(botApiUrl);
     String json = "{\"ssid\":\"" + escapeJson(wifiSsid) +
-      "\",\"apiUrl\":\"" + escapeJson(botApiUrl) +
+      "\",\"apiUrl\":\"" + escapeJson(apiBaseUrl) +
       "\",\"wifiConnected\":" + String(WiFi.isConnected() ? "true" : "false") + "}";
     server.send(200, "application/json", json);
   });
@@ -1733,17 +1776,19 @@ void setupWebServer() {
       server.send(400, "text/plain", "Wi-Fi SSID must contain 1 to 32 printable bytes.");
       return;
     }
-    if (requestedApiUrl.length() > 255 ||
-        (!requestedApiUrl.startsWith("http://") &&
-         !requestedApiUrl.startsWith("https://")) ||
-        !requestedApiUrl.endsWith("/api/index.php") ||
-        requestedApiUrl.indexOf('?') >= 0 ||
-        requestedApiUrl.indexOf('#') >= 0 ||
-        hasControlCharacters(requestedApiUrl) ||
-        requestedApiUrl.indexOf(' ') >= 0) {
-      server.send(400, "text/plain", "API URL must be HTTP or HTTPS and end with /api/index.php.");
+    String requestedApiBaseUrl = botApiBaseUrl(requestedApiUrl);
+    if (requestedApiBaseUrl.length() + strlen(BOT_API_PATH) > 255 ||
+        (!requestedApiBaseUrl.startsWith("http://") &&
+         !requestedApiBaseUrl.startsWith("https://")) ||
+        requestedApiBaseUrl.endsWith(BOT_API_PATH) ||
+        requestedApiBaseUrl.indexOf('?') >= 0 ||
+        requestedApiBaseUrl.indexOf('#') >= 0 ||
+        hasControlCharacters(requestedApiBaseUrl) ||
+        requestedApiBaseUrl.indexOf(' ') >= 0) {
+      server.send(400, "text/plain", "Enter a valid HTTP or HTTPS site base URL without a query or fragment.");
       return;
     }
+    requestedApiUrl = requestedApiBaseUrl + BOT_API_PATH;
 
     if (openNetwork) {
       requestedPassword = "";
@@ -2037,6 +2082,7 @@ void loop() {
 
   uint32_t now = millis();
   if (wifiSsid.length() > 0 && !WiFi.isConnected() &&
+      WiFi.status() != WL_IDLE_STATUS &&
       now - lastWiFiRetry >= 15000) {
     lastWiFiRetry = now;
     WiFi.reconnect();
