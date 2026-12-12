@@ -1,4 +1,5 @@
 <?php
+
 declare(strict_types=1);
 
 session_set_cookie_params([
@@ -25,6 +26,8 @@ class ApiException extends RuntimeException
         $this->status = $status;
     }
 }
+
+require_once __DIR__ . '/../includes/worker_bridge.php';
 
 function respond(int $status, array $payload): void
 {
@@ -407,26 +410,50 @@ try {
     $method = strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET');
     $body = in_array($method, ['POST', 'PUT', 'PATCH'], true) ? requestBody() : [];
 
+
     if ($resource === 'bot') {
-        requireBotKey();
+
         $action = $_GET['action'] ?? '';
 
-        if ($method === 'POST' && $action === 'heartbeat') {
-            if ($body !== []) {
-                apiError(422, 'Heartbeat request body must be an empty JSON object.');
-            }
+            /*
+        |--------------------------------------------------------------------------
+        | DIRECT MODE
+        |--------------------------------------------------------------------------
+        | ESP32 -> PHP API -> MySQL
+        |--------------------------------------------------------------------------
+        */
 
-            $db->query("
+        if (BOT_MODE === 'direct') {
+
+            requireBotKey();
+
+            // Robot heartbeat
+            if ($method === 'POST' && $action === 'heartbeat') {
+
+                if ($body !== []) {
+                    apiError(422, 'Heartbeat request body must be an empty JSON object.');
+                }
+
+                $db->query("
                 INSERT INTO bot_status (id, last_seen)
                 VALUES (1, UTC_TIMESTAMP())
                 ON DUPLICATE KEY UPDATE last_seen = UTC_TIMESTAMP()
             ");
-            success(['received' => true]);
-        }
 
-        if ($method === 'GET' && $action === 'next_ready') {
-            $order = $db->query("
-                SELECT o.id AS order_id, dt.table_number
+                success([
+                    'received' => true,
+                    'mode' => 'direct'
+                ]);
+            }
+
+            // Retrieve next ready order
+            if ($method === 'GET' && $action === 'next_ready') {
+
+                $order = $db->query("
+                SELECT
+                    o.id AS order_id,
+                    o.order_number,
+                    dt.table_number
                 FROM orders o
                 JOIN dining_tables dt ON dt.id = o.table_id
                 WHERE o.status = 'ready'
@@ -435,55 +462,115 @@ try {
                 LIMIT 1
             ")->fetch_assoc();
 
-            if ($order) {
-                $order['order_id'] = (int)$order['order_id'];
-            }
-            success($order ?: null);
-        }
-
-        if ($method === 'POST' && $action === 'served') {
-            $orderId = filter_var($body['order_id'] ?? null, FILTER_VALIDATE_INT);
-            if ($orderId === false || $orderId < 1) {
-                apiError(422, 'order_id must be a positive integer.');
-            }
-
-            $lookup = $db->prepare('SELECT status FROM orders WHERE id = ?');
-            $lookup->bind_param('i', $orderId);
-            $lookup->execute();
-            $order = $lookup->get_result()->fetch_assoc();
-            $lookup->close();
-            if (!$order) {
-                apiError(404, 'Order not found.');
-            }
-
-            if ($order['status'] === 'ready') {
-                $update = $db->prepare("
-                    UPDATE orders SET status = 'served'
-                    WHERE id = ? AND status = 'ready'
-                ");
-                $update->bind_param('i', $orderId);
-                $update->execute();
-                $changed = $update->affected_rows === 1;
-                $update->close();
-                if ($changed) {
-                    success(['order_id' => (int)$orderId, 'status' => 'served']);
+                if ($order) {
+                    $order['order_id'] = (int)$order['order_id'];
                 }
 
-                $lookup = $db->prepare('SELECT status FROM orders WHERE id = ?');
+                success([
+                    'mode' => 'direct',
+                    'mission' => $order ?: null
+                ]);
+            }
+
+            // Report completed delivery
+            if ($method === 'POST' && $action === 'served') {
+
+                $orderId = filter_var(
+                    $body['order_id'] ?? null,
+                    FILTER_VALIDATE_INT
+                );
+
+                if ($orderId === false || $orderId < 1) {
+                    apiError(422, 'order_id must be a positive integer.');
+                }
+
+                $lookup = $db->prepare("
+                SELECT status FROM orders WHERE id = ?
+            ");
+
                 $lookup->bind_param('i', $orderId);
                 $lookup->execute();
+
                 $order = $lookup->get_result()->fetch_assoc();
                 $lookup->close();
+
+                if (!$order) {
+                    apiError(404, 'Order not found.');
+                }
+
+                if ($order['status'] === 'ready') {
+
+                    $update = $db->prepare("
+                    UPDATE orders
+                    SET status = 'served'
+                    WHERE id = ? AND status = 'ready'
+                ");
+
+                    $update->bind_param('i', $orderId);
+                    $update->execute();
+
+                    $changed = $update->affected_rows === 1;
+                    $update->close();
+
+                    if ($changed) {
+                        success([
+                            'order_id' => (int)$orderId,
+                            'status' => 'served',
+                            'mode' => 'direct'
+                        ]);
+                    }
+
+                    $lookup = $db->prepare("
+                    SELECT status FROM orders WHERE id = ?
+                ");
+
+                    $lookup->bind_param('i', $orderId);
+                    $lookup->execute();
+
+                    $order = $lookup->get_result()->fetch_assoc();
+                    $lookup->close();
+                }
+
+                if ($order['status'] === 'served') {
+                    success([
+                        'order_id' => (int)$orderId,
+                        'status' => 'served',
+                        'mode' => 'direct'
+                    ]);
+                }
+
+                apiError(
+                    409,
+                    "Only ready orders can be marked served; current status is '{$order['status']}'."
+                );
             }
 
-            if ($order['status'] === 'served') {
-                success(['order_id' => (int)$orderId, 'status' => 'served']);
-            }
-            apiError(409, "Only ready orders can be marked served; current status is '{$order['status']}'.");
+            apiError(404, 'Unknown direct bot API action.');
         }
 
-        apiError(404, 'Unknown bot API action.');
+            /*
+        |--------------------------------------------------------------------------
+        | BRIDGE MODE
+        |--------------------------------------------------------------------------
+        | ESP32 -> Cloudflare Worker
+        | PHP -> MySQL
+        |--------------------------------------------------------------------------
+        */
+
+        if (BOT_MODE === 'bridge') {
+
+            // Prevent direct ESP32 access to MySQL bot endpoints.
+            // The ESP32 must use the Worker in bridge mode.
+
+            apiError(
+                403,
+                'Direct bot API is disabled. Use the Cloudflare Worker.'
+            );
+        }
+
+        apiError(500, 'Invalid BOT_MODE configuration.');
     }
+
 
     if ($resource === 'bot_status') {
         requireUser(['admin']);
@@ -739,6 +826,9 @@ try {
     if ($resource === 'orders') {
         requireUser(['admin', 'staff']);
         if ($method === 'GET') {
+            if (BOT_MODE === 'bridge') {
+                syncCompletedRobotMissions($db);
+            }
             $id = isset($_GET['id']) ? requireId() : null;
             $orders = getOrders($db, $id);
             if ($id !== null && !$orders) {
@@ -754,11 +844,40 @@ try {
             if (!is_string($status) || !in_array($status, $validStatuses, true)) {
                 apiError(422, 'status must be pending, preparing, ready, served, or cancelled.');
             }
+
+            $bridgeMission = null;
+            if (BOT_MODE === 'bridge' && $status === 'ready') {
+                $missionQuery = $db->prepare("
+                    SELECT o.order_number, dt.table_number
+                    FROM orders o
+                    JOIN dining_tables dt ON dt.id = o.table_id
+                    WHERE o.id = ?
+                ");
+                $missionQuery->bind_param('i', $id);
+                $missionQuery->execute();
+                $bridgeMission = $missionQuery->get_result()->fetch_assoc();
+                $missionQuery->close();
+                if (!$bridgeMission) {
+                    apiError(404, 'Order not found.');
+                }
+                if (!in_array($bridgeMission['table_number'], ['T01', 'T02', 'T03', 'T04'], true)) {
+                    apiError(422, 'The Worker bridge only supports robot tables T01-T04.');
+                }
+            }
+
             $stmt = $db->prepare('UPDATE orders SET status = ? WHERE id = ?');
             $stmt->bind_param('si', $status, $id);
             $stmt->execute();
             if ($stmt->affected_rows === 0 && !$db->query("SELECT id FROM orders WHERE id = $id")->num_rows) {
                 apiError(404, 'Order not found.');
+            }
+
+            if ($bridgeMission !== null) {
+                enqueueRobotMission(
+                    $id,
+                    (string)$bridgeMission['order_number'],
+                    (int)substr((string)$bridgeMission['table_number'], 1)
+                );
             }
             success(['id' => $id, 'status' => $status]);
         }

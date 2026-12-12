@@ -56,10 +56,12 @@ const uint8_t sensorPins[SENSOR_COUNT] = {
 #define WIFI_NAME "LineBot-Setup"
 #define WIFI_PASS "12345678"
 
-// Configure the station Wi-Fi and HTTP API from the dashboard's AP network panel.
+// Configure the station Wi-Fi and API URL from the dashboard's AP network panel.
 String wifiSsid;
 String wifiPassword;
 String botApiUrl;
+String botApiMode = "direct";
+String botToken;
 const char BOT_KEY[] = "a1b2c3d4e5f6g7h8"; // must match config/database.php
 const char BOT_ROOT_CA[] PROGMEM = R"PEM(
 -----BEGIN CERTIFICATE-----
@@ -92,6 +94,19 @@ oyi3B43njTOQ5yOf+1CceWxG1bQVs5ZufpsMljq4Ui0/1lvh+wjChP4kqKOJ2qxq
 4RgqsahDYVvTH9w7jXbyLeiNdd8XM2w9U/t7y0Ff/9yi0GE44Za4rF2LN9d11TPA
 mRGunUHBcnWEvgJBQl9nJEiU0Zsnvgc/ubhPgXRR4Xq37Z0j4r7g1SgEEzwxA57d
 emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIIB3DCCAYOgAwIBAgINAgPlfvU/k/2lCSGypjAKBggqhkjOPQQDAjBQMSQwIgYD
+VQQLExtHbG9iYWxTaWduIEVDQyBSb290IENBIC0gUjQxEzARBgNVBAoTCkdsb2Jh
+bFNpZ24xEzARBgNVBAMTCkdsb2JhbFNpZ24wHhcNMTIxMTEzMDAwMDAwWhcNMzgw
+MTE5MDMxNDA3WjBQMSQwIgYDVQQLExtHbG9iYWxTaWduIEVDQyBSb290IENBIC0g
+UjQxEzARBgNVBAoTCkdsb2Jh
+bFNpZ24xEzARBgNVBAMTCkdsb2JhbFNpZ24wWTAT
+BgcqhkjOPQIBBggqhkjOPQMBBwNCAAS4xnnTj2wlDp8uORkcA6SumuU5BwkWymOx
+uYb4ilfBV85C+nOh92VC/x7BALJucw7/xyHlGKSq2XE/qNS5zowdo0IwQDAOBgNV
+HQ8BAf8EBAMCAYYwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4EFgQUVLB7rUW44kB/
++wpu+74zyTyjhNUwCgYIKoZIzj0EAwIDRwAwRAIgIk90crlgr/HmnKAWBVBfw147
+bmF0774BxL4YSFlhgjICICadVGNA3jdgUM/I2O2dgq43mLyjj0xMqTQrbO/7lZsm
 -----END CERTIFICATE-----
 )PEM";
 
@@ -139,7 +154,7 @@ emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
 
 const char BOT_API_PATH[] = "/api/index.php";
 
-#define FW_VERSION "arena-5-markers v11 (base API URL + heartbeat + HTTPS)"
+#define FW_VERSION "arena-5-markers v12 (direct API + Worker bridge)"
 
 // Motor PWM frequency. 10 kHz gives the L298N better low-speed torque than 20 kHz.
 // If the motors whine, raise the U-turn speed in the dashboard.
@@ -219,16 +234,18 @@ bool lastButton = HIGH;
 uint32_t buttonTime = 0;
 
 int activeOrderId = 0;
+String activeWorkerTaskId;
 bool orderServePending = false;
 uint32_t lastOrderRetry = 0;
 uint32_t lastWiFiRetry = 0;
 String startError;
+bool testMovementMode = false;
 
 // Forward declarations for motor helpers used in calibration
 void drive(int left, int right);
 void stopMotors();
 void stopBot();
-bool startBot();
+bool startBot(bool testMode = false);
 
 // =================================================
 // 4. PERMANENT STORAGE (NVS / PREFERENCES)
@@ -268,6 +285,8 @@ bool saveNetworkSettingsToFlash() {
     : (prefs.remove("wifiPass") || !prefs.isKey("wifiPass"));
   saved = passwordSaved && saved;
   saved = (prefs.putString("apiUrl", botApiUrl) > 0) && saved;
+  saved = (prefs.putString("apiMode", botApiMode) > 0) && saved;
+  saved = (prefs.putString("botToken", botToken) > 0) && saved;
   prefs.remove("apiToken");
   prefs.remove("rootCa");
   prefs.end();
@@ -283,6 +302,11 @@ void loadAllFromFlash() {
   wifiSsid = prefs.getString("wifiSsid", "");
   wifiPassword = prefs.getString("wifiPass", "");
   botApiUrl = prefs.getString("apiUrl", "");
+  botApiMode = prefs.getString("apiMode", "direct");
+  if (botApiMode != "direct" && botApiMode != "bridge") {
+    botApiMode = "direct";
+  }
+  botToken = prefs.getString("botToken", "");
 
   Kp = prefs.getFloat("kp", Kp);
   Ki = prefs.getFloat("ki", Ki);
@@ -548,9 +572,19 @@ String botApiBaseUrl(const String& configuredUrl) {
   return baseUrl;
 }
 
-String botApiEndpointUrl(const String& configuredUrl) {
+String botApiEndpointUrl(const String& configuredUrl, const char* action) {
   String baseUrl = botApiBaseUrl(configuredUrl);
-  return baseUrl.length() == 0 ? "" : baseUrl + BOT_API_PATH;
+  if (baseUrl.length() == 0) return "";
+  if (botApiMode == "bridge") {
+    if (strcmp(action, "next_ready") == 0) {
+      return baseUrl + "/v1/robot/tasks";
+    }
+    if (strcmp(action, "served") == 0) {
+      return baseUrl + "/v1/robot/complete";
+    }
+    return "";
+  }
+  return baseUrl + BOT_API_PATH;
 }
 
 bool botApiRequest(const char* action, const char* method, const String& body,
@@ -564,15 +598,24 @@ bool botApiRequest(const char* action, const char* method, const String& body,
     error = "Could not lock the API connection.";
     return false;
   }
-  String endpointUrl = botApiEndpointUrl(botApiUrl);
+  if (botApiMode == "bridge" && strcmp(action, "heartbeat") == 0) {
+    return true;
+  }
+
+  bool useBridge = botApiMode == "bridge";
+  String endpointUrl = botApiEndpointUrl(botApiUrl, action);
   bool useHttps = endpointUrl.startsWith("https://");
   if ((!useHttps && !endpointUrl.startsWith("http://")) ||
       endpointUrl.length() > 255 ||
       botApiUrl.indexOf('?') >= 0) {
-    error = "Configure a valid HTTP or HTTPS API base URL from the dashboard.";
+    error = "Configure a valid HTTP or HTTPS API base URL for the selected mode.";
     return false;
   }
-  if (strlen(BOT_KEY) < 16) {
+  if (useBridge && botToken.length() == 0) {
+    error = "Set the Cloudflare Worker bot token in the dashboard.";
+    return false;
+  }
+  if (!useBridge && strlen(BOT_KEY) < 16) {
     error = "Set the same 16+ character BOT_KEY in the firmware and config/database.php.";
     return false;
   }
@@ -597,7 +640,9 @@ bool botApiRequest(const char* action, const char* method, const String& body,
   HTTPClient http;
   http.setConnectTimeout(5000);
   http.setTimeout(5000);
-  String url = endpointUrl + "?resource=bot&action=" + action;
+  String url = useBridge
+    ? endpointUrl
+    : endpointUrl + "?resource=bot&action=" + action;
   bool initialized = useHttps
     ? http.begin(secureClient, url)
     : http.begin(client, url);
@@ -607,7 +652,11 @@ bool botApiRequest(const char* action, const char* method, const String& body,
   }
 
   http.addHeader("Accept", "application/json");
-  http.addHeader("X-Bot-Key", BOT_KEY);
+  if (useBridge) {
+    http.addHeader("Authorization", "Bearer " + botToken);
+  } else {
+    http.addHeader("X-Bot-Key", BOT_KEY);
+  }
   int statusCode;
   if (strcmp(method, "POST") == 0) {
     http.addHeader("Content-Type", "application/json");
@@ -628,7 +677,7 @@ bool botApiRequest(const char* action, const char* method, const String& body,
 void botHeartbeatTask(void* parameter) {
   (void)parameter;
   for (;;) {
-    if (WiFi.isConnected()) {
+    if (WiFi.isConnected() && botApiMode == "direct") {
       String responseBody;
       String error;
       if (!botApiRequest("heartbeat", "POST", "{}", responseBody, error)) {
@@ -664,6 +713,26 @@ bool jsonIntField(const String& json, const char* key, int& value) {
   return value > 0;
 }
 
+bool jsonNullField(const String& json, const char* key) {
+  int start = 0;
+  return jsonFieldValueStart(json, key, start) &&
+         json.substring(start, start + 4) == "null";
+}
+
+bool jsonBoolField(const String& json, const char* key, bool& value) {
+  int start = 0;
+  if (!jsonFieldValueStart(json, key, start)) return false;
+  if (json.substring(start, start + 4) == "true") {
+    value = true;
+    return true;
+  }
+  if (json.substring(start, start + 5) == "false") {
+    value = false;
+    return true;
+  }
+  return false;
+}
+
 bool jsonStringField(const String& json, const char* key, String& value) {
   int start = 0;
   if (!jsonFieldValueStart(json, key, start)) return false;
@@ -683,16 +752,59 @@ bool jsonStringField(const String& json, const char* key, String& value) {
   return true;
 }
 
+bool validWorkerTaskId(const String& taskId) {
+  if (taskId.length() == 0 || taskId.length() > 64) return false;
+  for (size_t i = 0; i < taskId.length(); i++) {
+    char c = taskId[i];
+    if (!isDigit(c) && !(c >= 'a' && c <= 'f') &&
+        !(c >= 'A' && c <= 'F') && c != '-') {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool fetchNextReadyOrder(int& orderId, int& destination, String& error) {
   String responseBody;
   if (!botApiRequest("next_ready", "GET", "", responseBody, error)) {
     return false;
   }
-  int dataStart = 0;
-  if (jsonFieldValueStart(responseBody, "data", dataStart) &&
-      responseBody.substring(dataStart, dataStart + 4) == "null") {
+
+  bool noMission = botApiMode == "bridge"
+    ? jsonNullField(responseBody, "task")
+    : jsonNullField(responseBody, "data") ||
+      jsonNullField(responseBody, "mission");
+  if (noMission) {
     error = "No ready orders for supported tables T01-T04.";
     return false;
+  }
+
+  if (botApiMode == "bridge") {
+    String taskId;
+    String orderIdText;
+    if (!jsonStringField(responseBody, "id", taskId) ||
+        !validWorkerTaskId(taskId) ||
+        !jsonStringField(responseBody, "order_id", orderIdText) ||
+        orderIdText.length() == 0 || orderIdText.length() > 10 ||
+        !jsonIntField(responseBody, "table_number", destination) ||
+        destination > MAX_TABLES) {
+      error = "Worker response did not contain a valid task, order ID, and T01-T04 table.";
+      return false;
+    }
+    for (size_t i = 0; i < orderIdText.length(); i++) {
+      if (!isDigit(orderIdText[i])) {
+        error = "Worker response contained an invalid order ID.";
+        return false;
+      }
+    }
+    if (orderIdText.toInt() < 1) {
+      error = "Worker response contained an invalid order ID.";
+      return false;
+    }
+
+    activeWorkerTaskId = taskId;
+    orderId = orderIdText.toInt();
+    return true;
   }
 
   String tableNumber;
@@ -712,10 +824,38 @@ bool fetchNextReadyOrder(int& orderId, int& destination, String& error) {
     error = "The ready order table is outside the robot's T01-T04 route.";
     return false;
   }
+  activeWorkerTaskId = "";
   return true;
 }
 
 bool markActiveOrderServed(String& error) {
+  if (botApiMode == "bridge") {
+    if (activeWorkerTaskId.length() == 0) {
+      activeOrderId = 0;
+      orderServePending = false;
+      return true;
+    }
+
+    String responseBody;
+    String body = "{\"task_id\":\"" + activeWorkerTaskId +
+                  "\",\"result\":\"served\"}";
+    if (!botApiRequest("served", "POST", body, responseBody, error)) {
+      return false;
+    }
+
+    bool confirmed = false;
+    if (!jsonBoolField(responseBody, "ok", confirmed) || !confirmed) {
+      error = "The Worker did not confirm delivery completion.";
+      return false;
+    }
+
+    Serial.printf("Worker task %s marked served.\n", activeWorkerTaskId.c_str());
+    activeWorkerTaskId = "";
+    activeOrderId = 0;
+    orderServePending = false;
+    return true;
+  }
+
   if (activeOrderId < 1) {
     orderServePending = false;
     return true;
@@ -734,13 +874,14 @@ bool markActiveOrderServed(String& error) {
     return false;
   }
 
-  Serial.printf("Order %d marked served through HTTP API.\n", activeOrderId);
+  const char* apiProtocol = botApiUrl.startsWith("https://") ? "HTTPS" : "HTTP";
+  Serial.printf("Order %d marked served through %s API.\n", activeOrderId, apiProtocol);
   activeOrderId = 0;
   orderServePending = false;
   return true;
 }
 
-bool startBot() {
+bool startBot(bool testMode) {
   if (running) return true;
   if (!calibrated || calibrating) {
     startError = "Calibrate the sensors before starting a delivery.";
@@ -750,15 +891,20 @@ bool startBot() {
     startError = "The previous order still needs a served-status update.";
     return false;
   }
-
-  int selectedOrderId = 0;
-  int selectedDestination = 0;
-  if (!fetchNextReadyOrder(selectedOrderId, selectedDestination, startError)) {
-    Serial.println("Robot start blocked: " + startError);
-    return false;
+  if (testMode) {
+    activeOrderId = 0;
+    activeWorkerTaskId = "";
+  } else {
+    int selectedOrderId = 0;
+    int selectedDestination = 0;
+    if (!fetchNextReadyOrder(selectedOrderId, selectedDestination, startError)) {
+      Serial.println("Robot start blocked: " + startError);
+      return false;
+    }
+    activeOrderId = selectedOrderId;
+    targetMarkerCount = selectedDestination;
   }
-  activeOrderId = selectedOrderId;
-  targetMarkerCount = selectedDestination;
+  testMovementMode = testMode;
 
   integral = 0;
   lastError = 0;
@@ -781,13 +927,19 @@ bool startBot() {
 
   running = true;
 
-  Serial.printf("Robot started for order %d, destination T%02d.\n",
-                activeOrderId, targetMarkerCount);
+  if (testMode) {
+    Serial.printf("Test movement started with configured destination T%02d (no order).\n",
+                  targetMarkerCount);
+  } else {
+    Serial.printf("Robot started for order %d, destination T%02d.\n",
+                  activeOrderId, targetMarkerCount);
+  }
   return true;
 }
 
 void stopBot() {
   running = false;
+  testMovementMode = false;
   missionState = MISSION_IDLE;
   searching = false;
   fullBlackStreak = 0;
@@ -1217,7 +1369,8 @@ const char webpage[] PROGMEM = R"rawliteral(
     input[type=number],
     input[type=text],
     input[type=password],
-    input[type=url] {
+    input[type=url],
+    select {
       width: 95px;
       padding: 7px;
       border-radius: 5px;
@@ -1226,7 +1379,8 @@ const char webpage[] PROGMEM = R"rawliteral(
 
     input[type=text],
     input[type=password],
-    input[type=url] {
+    input[type=url],
+    select {
       width: 62%;
     }
 
@@ -1331,10 +1485,23 @@ const char webpage[] PROGMEM = R"rawliteral(
       </label>
 
       <label>
-        API endpoint
+        Bot connection mode
+        <select id="apiMode" onchange="updateApiModeFields()">
+          <option value="direct">Direct PHP API</option>
+          <option value="bridge">Cloudflare Worker bridge</option>
+        </select>
+      </label>
+
+      <label>
+        API / Worker base URL
         <input type="url" id="apiUrl" placeholder="https://host">
       </label>
-      <p><small>Enter the site base URL; <code>/api/index.php</code> is added automatically. HTTPS validates against the ISRG Root X1 CA; other certificate authorities require a firmware update. Plain HTTP sends BOT_KEY without encryption and is only for a trusted local network.</small></p>
+
+      <label id="botTokenLabel">
+        Worker bot token
+        <input type="password" id="botToken" autocomplete="new-password">
+      </label>
+      <p><small>Direct mode calls <code>/api/index.php</code> with the firmware BOT_KEY and requires PHP <code>BOT_MODE=direct</code>. Bridge mode calls the Worker's <code>/v1/robot/tasks</code> and <code>/v1/robot/complete</code> routes with its BOT_TOKEN; PHP must use <code>BOT_MODE=bridge</code> and have the Worker bridge settings configured. Leave the token blank to keep the saved token. HTTPS validates against the bundled ISRG Root X1 and GlobalSign ECC Root R4 certificates.</small></p>
 
       <p><small id="networkMessage"></small></p>
 
@@ -1367,6 +1534,10 @@ const char webpage[] PROGMEM = R"rawliteral(
 
       <button class="green" onclick="apply()">
         Save Route Settings
+      </button>
+
+      <button class="orange" onclick="testRobotMovement()">
+        Test Configured Route (No Order)
       </button>
 
     </div>
@@ -1459,6 +1630,10 @@ const char webpage[] PROGMEM = R"rawliteral(
       let pollingTimer = null;
       let robotRunning = false;
 
+      const updateApiModeFields = () => {
+        $('botTokenLabel').hidden = $('apiMode').value !== 'bridge';
+      };
+
       const request = async (url) => {
         try {
           const response = await fetch(url);
@@ -1476,9 +1651,9 @@ const char webpage[] PROGMEM = R"rawliteral(
 
       const updateRouteStatus = (s) => {
         $('route').textContent =
-          s.waitingForReturn ? 'AT TABLE - WAITING' :
-          s.returning ? 'RETURNING TO KITCHEN' :
-          s.running ? 'OUTBOUND' : 'IDLE';
+          s.waitingForReturn ? (s.testMode ? 'TEST AT TABLE - WAITING' : 'AT TABLE - WAITING') :
+          s.returning ? (s.testMode ? 'TEST RETURNING TO KITCHEN' : 'RETURNING TO KITCHEN') :
+          s.running ? (s.testMode ? 'TEST OUTBOUND' : 'OUTBOUND') : 'IDLE';
         $('progress').textContent = `${s.markers} / ${s.target}`;
         $('returnBtn').hidden = !s.waitingForReturn;
         $('target').disabled = s.running;
@@ -1492,6 +1667,12 @@ const char webpage[] PROGMEM = R"rawliteral(
           const settings = await response.json();
           $('wifiSsid').value = settings.ssid;
           $('apiUrl').value = settings.apiUrl;
+          $('apiMode').value = settings.apiMode;
+          $('botToken').value = '';
+          $('botTokenLabel').hidden = settings.apiMode !== 'bridge';
+          $('botToken').placeholder = settings.botTokenConfigured
+            ? 'Saved; leave blank to keep current token'
+            : 'Enter the Worker BOT_TOKEN';
           $('networkMessage').textContent = settings.wifiConnected
             ? 'Station Wi-Fi connected.'
             : 'Station Wi-Fi disconnected. The setup access point remains available.';
@@ -1506,7 +1687,9 @@ const char webpage[] PROGMEM = R"rawliteral(
           ssid: $('wifiSsid').value,
           password: $('wifiPassword').value,
           openNetwork: $('openNetwork').checked ? '1' : '0',
-          apiUrl: $('apiUrl').value
+          apiUrl: $('apiUrl').value,
+          apiMode: $('apiMode').value,
+          botToken: $('botToken').value
         });
 
         try {
@@ -1518,6 +1701,7 @@ const char webpage[] PROGMEM = R"rawliteral(
           const message = await response.text();
           if (!response.ok) throw new Error(message);
           $('wifiPassword').value = '';
+          $('botToken').value = '';
           $('openNetwork').checked = false;
           await loadNetworkSettings();
           $('networkMessage').textContent = message;
@@ -1544,7 +1728,7 @@ const char webpage[] PROGMEM = R"rawliteral(
           let s = await (await fetch('/status')).json();
 
           $('status').textContent =
-            s.running ? 'RUNNING' : 'STOPPED';
+            s.running ? (s.testMode ? 'RUNNING (TEST)' : 'RUNNING') : 'STOPPED';
 
           $('cal').textContent =
             s.calibrated ? 'YES' : 'NO';
@@ -1624,6 +1808,32 @@ const char webpage[] PROGMEM = R"rawliteral(
         }
       };
 
+      const testRobotMovement = async () => {
+        try {
+          const routeParams = new URLSearchParams({
+            target: $('target').value,
+            turnMs: $('turnMs').value
+          });
+          const settingsResponse = await fetch('/settings?' + routeParams);
+          const settingsMessage = await settingsResponse.text();
+          if (!settingsResponse.ok) throw new Error(settingsMessage);
+
+          const response = await fetch('/teststart');
+          const message = await response.text();
+          if (!response.ok) throw new Error(message);
+          let s = await (await fetch('/status')).json();
+          robotRunning = s.running;
+          if (robotRunning) {
+            startLiveUpdates();
+          }
+          updateRouteStatus(s);
+          $('status').textContent =
+            robotRunning ? 'RUNNING (TEST)' : 'STOPPED';
+        } catch (e) {
+          alert(e.message || 'Configured route test could not be started.');
+        }
+      };
+
       const stopRobot = async () => {
         await request('/stop');
         robotRunning = false;
@@ -1656,7 +1866,7 @@ const char webpage[] PROGMEM = R"rawliteral(
 
           $('status').textContent =
             isCalibrating ? 'CALIBRATING' :
-            s.running ? 'RUNNING' : 'STOPPED';
+            s.running ? (s.testMode ? 'RUNNING (TEST)' : 'RUNNING') : 'STOPPED';
 
           $('cal').textContent =
             s.calibrated ? 'YES' :
@@ -1751,7 +1961,9 @@ void setupWebServer() {
     String apiBaseUrl = botApiBaseUrl(botApiUrl);
     String json = "{\"ssid\":\"" + escapeJson(wifiSsid) +
       "\",\"apiUrl\":\"" + escapeJson(apiBaseUrl) +
-      "\",\"wifiConnected\":" + String(WiFi.isConnected() ? "true" : "false") + "}";
+      "\",\"apiMode\":\"" + escapeJson(botApiMode) +
+      "\",\"botTokenConfigured\":" + String(botToken.length() > 0 ? "true" : "false") +
+      ",\"wifiConnected\":" + String(WiFi.isConnected() ? "true" : "false") + "}";
     server.send(200, "application/json", json);
   });
 
@@ -1761,7 +1973,8 @@ void setupWebServer() {
       return;
     }
     if (!server.hasArg("ssid") || !server.hasArg("password") ||
-        !server.hasArg("openNetwork") || !server.hasArg("apiUrl")) {
+        !server.hasArg("openNetwork") || !server.hasArg("apiUrl") ||
+        !server.hasArg("apiMode") || !server.hasArg("botToken")) {
       server.send(400, "text/plain", "Wi-Fi and API fields are required.");
       return;
     }
@@ -1769,6 +1982,8 @@ void setupWebServer() {
     String requestedSsid = server.arg("ssid");
     String requestedPassword = server.arg("password");
     String requestedApiUrl = server.arg("apiUrl");
+    String requestedApiMode = server.arg("apiMode");
+    String requestedBotToken = server.arg("botToken");
     bool openNetwork = server.arg("openNetwork") == "1";
 
     if (requestedSsid.length() == 0 || requestedSsid.length() > 32 ||
@@ -1776,8 +1991,28 @@ void setupWebServer() {
       server.send(400, "text/plain", "Wi-Fi SSID must contain 1 to 32 printable bytes.");
       return;
     }
+    if (requestedApiMode != "direct" && requestedApiMode != "bridge") {
+      server.send(400, "text/plain", "Select direct PHP API or Cloudflare Worker bridge mode.");
+      return;
+    }
+
+    if (requestedBotToken.length() == 0) {
+      requestedBotToken = botToken;
+    }
+    if (requestedBotToken.length() > 256 || hasControlCharacters(requestedBotToken)) {
+      server.send(400, "text/plain", "Worker bot token must be at most 256 printable characters.");
+      return;
+    }
+    if (requestedApiMode == "bridge" && requestedBotToken.length() == 0) {
+      server.send(400, "text/plain", "Enter the Worker BOT_TOKEN to use bridge mode.");
+      return;
+    }
+
     String requestedApiBaseUrl = botApiBaseUrl(requestedApiUrl);
-    if (requestedApiBaseUrl.length() + strlen(BOT_API_PATH) > 255 ||
+    const char* apiPath = requestedApiMode == "bridge"
+      ? "/v1/robot/complete"
+      : BOT_API_PATH;
+    if (requestedApiBaseUrl.length() + strlen(apiPath) > 255 ||
         (!requestedApiBaseUrl.startsWith("http://") &&
          !requestedApiBaseUrl.startsWith("https://")) ||
         requestedApiBaseUrl.endsWith(BOT_API_PATH) ||
@@ -1785,10 +2020,15 @@ void setupWebServer() {
         requestedApiBaseUrl.indexOf('#') >= 0 ||
         hasControlCharacters(requestedApiBaseUrl) ||
         requestedApiBaseUrl.indexOf(' ') >= 0) {
-      server.send(400, "text/plain", "Enter a valid HTTP or HTTPS site base URL without a query or fragment.");
+      server.send(400, "text/plain", "Enter a valid HTTP or HTTPS API base URL without a query or fragment.");
       return;
     }
-    requestedApiUrl = requestedApiBaseUrl + BOT_API_PATH;
+    if (requestedApiMode == "bridge" &&
+        !requestedApiBaseUrl.startsWith("https://")) {
+      server.send(400, "text/plain", "Cloudflare Worker bridge mode requires HTTPS.");
+      return;
+    }
+    requestedApiUrl = requestedApiBaseUrl;
 
     if (openNetwork) {
       requestedPassword = "";
@@ -1808,13 +2048,19 @@ void setupWebServer() {
       String oldSsid = wifiSsid;
       String oldPassword = wifiPassword;
       String oldApiUrl = botApiUrl;
+      String oldApiMode = botApiMode;
+      String oldBotToken = botToken;
       wifiSsid = requestedSsid;
       wifiPassword = requestedPassword;
       botApiUrl = requestedApiUrl;
+      botApiMode = requestedApiMode;
+      botToken = requestedBotToken;
       if (!saveNetworkSettingsToFlash()) {
         wifiSsid = oldSsid;
         wifiPassword = oldPassword;
         botApiUrl = oldApiUrl;
+        botApiMode = oldApiMode;
+        botToken = oldBotToken;
         server.send(500, "text/plain", "Could not save network settings to flash.");
         return;
       }
@@ -1830,6 +2076,14 @@ void setupWebServer() {
       return;
     }
     server.send(200, "text/plain", "Delivery started.");
+  });
+
+  server.on("/teststart", []() {
+    if (!startBot(true)) {
+      server.send(503, "text/plain", startError);
+      return;
+    }
+    server.send(200, "text/plain", "Configured route test started.");
   });
 
   server.on("/stop", []() {
@@ -1938,6 +2192,7 @@ void setupWebServer() {
     String json = "{";
 
     json += "\"running\":" + String(running ? "true" : "false");
+    json += ",\"testMode\":" + String(testMovementMode ? "true" : "false");
     json += ",\"calibrating\":" + String(calibrating ? "true" : "false");
     json += ",\"calibrated\":" + String(calibrated ? "true" : "false");
     json += ",\"orderId\":" + String(activeOrderId);

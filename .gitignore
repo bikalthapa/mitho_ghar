@@ -1,1 +1,10 @@
-./config
+# Configuration and secrets
+/config/
+/.env
+.env.*
+
+# Dependencies
+/vendor/
+
+# Temporary files
+*.log
