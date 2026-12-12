@@ -47,14 +47,33 @@ function workerBridgeRequest(string $path, string $method = 'GET', ?array $paylo
 
     if ($response === false) {
         error_log('Cloudflare Worker request failed: ' . $curlError);
-        apiError(502, 'Could not reach the Cloudflare Worker.');
+        $curlError = preg_replace('/[\x00-\x1F\x7F]/', ' ', $curlError);
+        apiError(502, 'Could not reach the Cloudflare Worker: ' . substr($curlError, 0, 180));
     }
 
     $result = json_decode($response, true);
     if ($httpCode < 200 || $httpCode >= 300 ||
         !is_array($result) || empty($result['ok'])) {
         error_log('Cloudflare Worker returned HTTP ' . $httpCode . ': ' . substr($response, 0, 512));
-        apiError(502, 'The Cloudflare Worker rejected or could not process the request.');
+        $workerMessage = null;
+        if (is_array($result)) {
+            $workerError = $result['error'] ?? null;
+            if (is_array($workerError)) {
+                $workerMessage = $workerError['message'] ?? null;
+            } elseif (is_string($workerError)) {
+                $workerMessage = $workerError;
+            } else {
+                $workerMessage = $result['message'] ?? null;
+            }
+        }
+        if (!is_string($workerMessage) || $workerMessage === '') {
+            $workerMessage = 'request rejected or failed';
+        }
+        $workerMessage = preg_replace('/[\x00-\x1F\x7F]/', ' ', $workerMessage);
+        apiError(
+            502,
+            'Cloudflare Worker HTTP ' . $httpCode . ': ' . substr($workerMessage, 0, 160)
+        );
     }
 
     return $result;

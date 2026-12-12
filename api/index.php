@@ -827,7 +827,12 @@ try {
         requireUser(['admin', 'staff']);
         if ($method === 'GET') {
             if (BOT_MODE === 'bridge') {
-                syncCompletedRobotMissions($db);
+                try {
+                    syncCompletedRobotMissions($db);
+                } catch (ApiException $e) {
+                    error_log('Cloudflare Worker order-sync warning: ' . $e->getMessage());
+                    header('X-Bridge-Sync-Warning: ' . rawurlencode($e->getMessage()));
+                }
             }
             $id = isset($_GET['id']) ? requireId() : null;
             $orders = getOrders($db, $id);

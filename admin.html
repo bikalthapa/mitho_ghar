@@ -347,6 +347,12 @@
       if (method !== "GET" && csrfToken) headers["X-CSRF-Token"] = csrfToken;
 
       const response = await fetch(`${API_URL}?${params}`, options);
+      const bridgeSyncWarning = response.headers.get("X-Bridge-Sync-Warning");
+      if (bridgeSyncWarning) {
+        const warning = decodeURIComponent(bridgeSyncWarning);
+        notify(`Orders loaded, but Worker sync failed: ${warning}`, true);
+      }
+
       let payload;
       try {
         payload = await response.json();
