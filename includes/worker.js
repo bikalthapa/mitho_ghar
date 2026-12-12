@@ -87,10 +87,20 @@ async function syncServedMissionToPhp(env, missionId) {
     throw new Error(`PHP callback returned non-JSON (HTTP ${response.status}).`);
   }
 
-  if (!response.ok ||
-      payload?.data?.status !== "served" ||
+  if (!response.ok) {
+    const phpError = typeof payload?.error === "string"
+      ? payload.error
+      : payload?.error?.message;
+    const detail = typeof phpError === "string"
+      ? phpError.replace(/[\r\n]/g, " ").slice(0, 180)
+      : "PHP rejected the callback.";
+    throw new Error(`PHP returned HTTP ${response.status}: ${detail}`);
+  }
+  if (payload?.data?.status !== "served" ||
       String(payload.data.order_id) !== String(mission.order_id)) {
-    throw new Error(`PHP callback failed (HTTP ${response.status}).`);
+    throw new Error(
+      `PHP did not confirm this order as served (HTTP ${response.status}).`
+    );
   }
 
   await env.DB.prepare(`
@@ -264,9 +274,10 @@ export default {
               try {
                 await syncServedMissionToPhp(env, body.task_id);
               } catch (error) {
-                console.error("PHP order callback failed:", error);
+                const detail = error instanceof Error ? error.message : String(error);
+                console.error(`PHP order callback failed: ${detail}`);
                 return json({
-                  error: "Delivery is saved in the Worker, but the restaurant order update failed; retrying.",
+                  error: `Delivery is saved in the Worker, but the restaurant order update failed; retrying. ${detail}`,
                 }, 502);
               }
             }
@@ -280,9 +291,10 @@ export default {
           try {
             await syncServedMissionToPhp(env, body.task_id);
           } catch (error) {
-            console.error("PHP order callback failed:", error);
+            const detail = error instanceof Error ? error.message : String(error);
+            console.error(`PHP order callback failed: ${detail}`);
             return json({
-              error: "Delivery is saved in the Worker, but the restaurant order update failed; retrying.",
+              error: `Delivery is saved in the Worker, but the restaurant order update failed; retrying. ${detail}`,
             }, 502);
           }
         }

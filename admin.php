@@ -387,6 +387,10 @@ header('X-Content-Type-Options: nosniff');
     let toastTimer;
     let botStatusTimer = null;
     let botStatusRequestInFlight = false;
+    let workerMissionPollTimer = null;
+    let workerMissionSyncInFlight = false;
+    let workerOrdersHaveReady = false;
+    let lastWorkerMissionPollError = "";
     let botMode = SERVER_CONFIG.botMode;
     let workerBaseUrl = SERVER_CONFIG.workerUrl;
     let workerBridgeSecret = SERVER_CONFIG.bridgeSecret;
@@ -475,31 +479,94 @@ header('X-Content-Type-Options: nosniff');
       return payload;
     }
 
-    async function syncCompletedWorkerMissions() {
-      const result = await workerRequest("/internal/completed?limit=50");
-      if (!Array.isArray(result.missions)) {
-        throw new Error("Worker returned an invalid completed-missions response.");
+    async function syncCompletedWorkerMissions(silent = false) {
+      if (workerMissionSyncInFlight) {
+        if (!silent) notify("A Worker delivery sync is already running.");
+        return 0;
       }
-      if (result.missions.length === 0) {
-        notify("No completed Worker deliveries need syncing.");
+
+      workerMissionSyncInFlight = true;
+      try {
+        const result = await workerRequest("/internal/completed?limit=50");
+        if (!Array.isArray(result.missions)) {
+          throw new Error("Worker returned an invalid completed-missions response.");
+        }
+        if (result.missions.length === 0) {
+          if (!silent) notify("No completed Worker deliveries need syncing.");
+          return 0;
+        }
+
+        const missionIds = [];
+        for (const mission of result.missions) {
+          const orderId = Number(mission.order_id);
+          if (typeof mission.id !== "string" || !mission.id ||
+              mission.status !== "served" ||
+              !Number.isSafeInteger(orderId) || orderId < 1) {
+            throw new Error("Worker returned an invalid completed mission.");
+          }
+          await api("orders", "PATCH", { status: "served" }, orderId);
+          missionIds.push(mission.id);
+        }
+
+        await workerRequest("/internal/ack", "POST", { ids: missionIds });
+        if (!silent) {
+          notify(`Synced ${missionIds.length} completed Worker delivery(s).`);
+        }
+        if (currentView === "orders") {
+          await showView("orders");
+        }
+        return missionIds.length;
+      } finally {
+        workerMissionSyncInFlight = false;
+      }
+    }
+
+    async function pollWorkerMissions() {
+      if (!currentUser || document.hidden || botMode !== "bridge" ||
+          !workerBridgeSecret.trim() || currentView !== "orders" ||
+          !workerOrdersHaveReady) {
         return;
       }
 
-      const missionIds = [];
-      for (const mission of result.missions) {
-        const orderId = Number(mission.order_id);
-        if (typeof mission.id !== "string" || !mission.id ||
-            mission.status !== "served" ||
-            !Number.isSafeInteger(orderId) || orderId < 1) {
-          throw new Error("Worker returned an invalid completed mission.");
+      try {
+        await syncCompletedWorkerMissions(true);
+        lastWorkerMissionPollError = "";
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (message !== lastWorkerMissionPollError) {
+          notify(`Automatic Worker delivery sync failed: ${message}`, true);
+          lastWorkerMissionPollError = message;
         }
-        await api("orders", "PATCH", { status: "served" }, orderId);
-        missionIds.push(mission.id);
+      }
+    }
+
+    function startWorkerMissionPolling() {
+      if (botMode !== "bridge" || !workerBridgeSecret.trim() ||
+          currentView !== "orders" || !workerOrdersHaveReady ||
+          workerMissionPollTimer !== null) {
+        return;
       }
 
-      await workerRequest("/internal/ack", "POST", { ids: missionIds });
-      notify(`Synced ${missionIds.length} completed Worker delivery(s).`);
-      await showView(currentView);
+      workerMissionPollTimer = setInterval(pollWorkerMissions, 15000);
+      void pollWorkerMissions();
+    }
+
+    function stopWorkerMissionPolling() {
+      if (workerMissionPollTimer !== null) {
+        clearInterval(workerMissionPollTimer);
+        workerMissionPollTimer = null;
+      }
+      workerOrdersHaveReady = false;
+      lastWorkerMissionPollError = "";
+    }
+
+    function updateWorkerMissionPollingState(hasReadyOrder) {
+      workerOrdersHaveReady = hasReadyOrder;
+      if (workerOrdersHaveReady) {
+        startWorkerMissionPolling();
+      } else {
+        stopWorkerMissionPolling();
+      }
     }
 
     function notify(message, isError = false) {
@@ -516,6 +583,7 @@ header('X-Content-Type-Options: nosniff');
         clearInterval(botStatusTimer);
         botStatusTimer = null;
       }
+      stopWorkerMissionPolling();
       workerBridgeSecret = "";
       SERVER_CONFIG.bridgeSecret = "";
       byId("dashboard").hidden = true;
@@ -630,6 +698,9 @@ header('X-Content-Type-Options: nosniff');
         view = "overview";
       }
       if (updateUrl) updateViewUrl(view);
+      if (view !== "orders") {
+        stopWorkerMissionPolling();
+      }
       if (botStatusTimer !== null) {
         clearInterval(botStatusTimer);
         botStatusTimer = null;
@@ -673,6 +744,10 @@ header('X-Content-Type-Options: nosniff');
         updateViewUrl(view, true);
         showView(view);
       }
+    });
+
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) void pollWorkerMissions();
     });
 
     async function renderOverview() {
@@ -799,6 +874,10 @@ header('X-Content-Type-Options: nosniff');
             if (result.workerDispatch) {
               await workerRequest("/internal/enqueue", "POST", result.workerDispatch.payload);
             }
+            updateWorkerMissionPollingState(
+              [...document.querySelectorAll("[data-order-status]")]
+                .some(orderStatus => orderStatus.value === "ready")
+            );
             notify(result.workerDispatch
               ? "Order marked Ready and sent to the Worker."
               : "Order status updated.");
@@ -845,10 +924,13 @@ header('X-Content-Type-Options: nosniff');
 
     function renderOrders(orders) {
       const isAdmin = currentUser.role === "admin";
+      updateWorkerMissionPollingState(
+        botMode === "bridge" && orders.some(order => order.status === "ready")
+      );
       const bridgePanel = botMode === "bridge" ? `
         <section class="panel" style="margin-bottom:18px">
           <div class="panel-head">
-            <div><h2>Worker bridge</h2><p>Configured by the server for this authenticated session.</p></div>
+            <div><h2>Worker bridge</h2><p>When an order is Ready, served deliveries sync every 15 seconds while the Orders page is open.</p></div>
             <button class="quiet-btn" id="syncWorkerMissions" type="button">Sync completed deliveries</button>
           </div>
         </section>` : "";
