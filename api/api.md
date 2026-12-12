@@ -67,8 +67,8 @@ The session cookie is configured as `HttpOnly`, `SameSite=Lax`, and `Secure` whe
 
 ### Robot API
 
-The ESP32 robot endpoints use a shared key, not a PHP session. Set the same
-random value of at least 16 characters as `BOT_KEY` in
+In direct mode, the ESP32 robot endpoints use a shared key, not a PHP session.
+Set the same random value of at least 16 characters as `BOT_KEY` in
 `config/database.php` and the `BOT_KEY` setting in the firmware.
 
 The robot sends it in the `X-Bot-Key` header. HTTPS validates the server
@@ -87,6 +87,15 @@ The firmware sends a heartbeat every 15 seconds while station Wi-Fi is
 connected. The admin-only `GET ?resource=bot_status` endpoint reports the bot
 as connected when its last heartbeat was received within the past 60 seconds.
 This indicates recent API reachability, not the bot's physical or motor state.
+
+In bridge mode, the ESP32 reports completion to the Cloudflare Worker. The
+Worker then calls
+`POST https://mithoghar.free.je/api/index.php?resource=worker_callback` with
+`X-Bridge-Secret` and a JSON `order_id`. Configure the same `BRIDGE_SECRET` in
+the PHP configuration and the Worker's `BRIDGE_SECRET` binding. The callback
+idempotently changes a `ready` order to `served`; an order already marked
+`served` is accepted. The Worker records successful synchronization so the
+admin dashboard's manual sync remains available as a fallback.
 
 Fresh installations create the `bot_status` table through `install.php`.
 For an existing installation, apply `api/migrations/20261211_bot_status.sql`

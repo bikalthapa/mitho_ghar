@@ -1,4 +1,6 @@
 const BOT_ID = "waiterbot-01";
+const PHP_ORDER_CALLBACK_URL =
+  "https://mithoghar.free.je/api/index.php?resource=worker_callback";
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -50,6 +52,52 @@ async function parseJsonBody(request) {
   } catch {
     return { ok: false, error: "Invalid JSON body" };
   }
+}
+
+async function syncServedMissionToPhp(env, missionId) {
+  const mission = await env.DB.prepare(`
+    SELECT order_id, status, synced_at
+    FROM missions
+    WHERE id = ? AND bot_id = ?
+  `).bind(missionId, BOT_ID).first();
+
+  if (!mission || mission.status !== "served") {
+    throw new Error("Served mission could not be loaded for PHP synchronization.");
+  }
+  if (mission.synced_at !== null) {
+    return;
+  }
+  if (!env.BRIDGE_SECRET) {
+    throw new Error("Worker bridge secret is not configured.");
+  }
+
+  const response = await fetch(PHP_ORDER_CALLBACK_URL, {
+    method: "POST",
+    headers: {
+      "Accept": "application/json",
+      "Content-Type": "application/json",
+      "X-Bridge-Secret": env.BRIDGE_SECRET,
+    },
+    body: JSON.stringify({ order_id: String(mission.order_id) }),
+  });
+  let payload;
+  try {
+    payload = await response.json();
+  } catch {
+    throw new Error(`PHP callback returned non-JSON (HTTP ${response.status}).`);
+  }
+
+  if (!response.ok ||
+      payload?.data?.status !== "served" ||
+      String(payload.data.order_id) !== String(mission.order_id)) {
+    throw new Error(`PHP callback failed (HTTP ${response.status}).`);
+  }
+
+  await env.DB.prepare(`
+    UPDATE missions
+    SET synced_at = ?
+    WHERE id = ? AND status = 'served' AND synced_at IS NULL
+  `).bind(Math.floor(Date.now() / 1000), missionId).run();
 }
 
 export default {
@@ -212,10 +260,31 @@ export default {
           `).bind(body.task_id, BOT_ID).first();
 
           if (existing && existing.status === body.result) {
+            if (body.result === "served") {
+              try {
+                await syncServedMissionToPhp(env, body.task_id);
+              } catch (error) {
+                console.error("PHP order callback failed:", error);
+                return json({
+                  error: "Delivery is saved in the Worker, but the restaurant order update failed; retrying.",
+                }, 502);
+              }
+            }
             return json({ ok: true, duplicate: true });
           }
 
           return json({ error: "Mission not found" }, 409);
+        }
+
+        if (body.result === "served") {
+          try {
+            await syncServedMissionToPhp(env, body.task_id);
+          } catch (error) {
+            console.error("PHP order callback failed:", error);
+            return json({
+              error: "Delivery is saved in the Worker, but the restaurant order update failed; retrying.",
+            }, 502);
+          }
         }
 
         return json({ ok: true });

@@ -574,6 +574,57 @@ try {
         apiError(500, 'Invalid BOT_MODE configuration.');
     }
 
+    if ($resource === 'worker_callback') {
+        if ($method !== 'POST') {
+            apiError(405, 'Method not allowed.');
+        }
+        if (BOT_MODE !== 'bridge') {
+            apiError(403, 'Worker callbacks are only enabled in bridge mode.');
+        }
+
+        $bridgeSecret = $_SERVER['HTTP_X_BRIDGE_SECRET'] ?? '';
+        if (!defined('BRIDGE_SECRET') || !is_string(BRIDGE_SECRET) ||
+            BRIDGE_SECRET === '' || !is_string($bridgeSecret) ||
+            !hash_equals(BRIDGE_SECRET, $bridgeSecret)) {
+            apiError(401, 'Invalid or missing Worker bridge secret.');
+        }
+
+        $orderId = filter_var($body['order_id'] ?? null, FILTER_VALIDATE_INT);
+        if ($orderId === false || $orderId < 1) {
+            apiError(422, 'order_id must be a positive integer.');
+        }
+
+        $update = $db->prepare("
+            UPDATE orders
+            SET status = 'served'
+            WHERE id = ? AND status = 'ready'
+        ");
+        $update->bind_param('i', $orderId);
+        $update->execute();
+        $changed = $update->affected_rows === 1;
+        $update->close();
+
+        if (!$changed) {
+            $lookup = $db->prepare('SELECT status FROM orders WHERE id = ?');
+            $lookup->bind_param('i', $orderId);
+            $lookup->execute();
+            $order = $lookup->get_result()->fetch_assoc();
+            $lookup->close();
+
+            if (!$order) {
+                apiError(404, 'Order not found.');
+            }
+            if ($order['status'] !== 'served') {
+                apiError(409, 'Only ready orders can be marked served.');
+            }
+        }
+
+        success([
+            'order_id' => (int)$orderId,
+            'status' => 'served',
+        ]);
+    }
+
 
     if ($resource === 'bot_status') {
         requireUser(['admin']);
