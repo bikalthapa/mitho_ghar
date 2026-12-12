@@ -406,8 +406,12 @@ header('X-Content-Type-Options: nosniff');
       const headers = { Accept: "application/json" };
       const options = { method, headers, credentials: "same-origin" };
       if (data !== null) {
-        headers["Content-Type"] = "application/json";
-        options.body = JSON.stringify(data);
+        if (data instanceof FormData) {
+          options.body = data;
+        } else {
+          headers["Content-Type"] = "application/json";
+          options.body = JSON.stringify(data);
+        }
       }
       if (method !== "GET" && csrfToken) headers["X-CSRF-Token"] = csrfToken;
 
@@ -937,6 +941,7 @@ header('X-Content-Type-Options: nosniff');
         { key: "category_id", label: "Category", type: "category" },
         { key: "description", label: "Description", type: "textarea" },
         { key: "image_path", label: "Image URL or path", type: "text", maxLength: 255 },
+        { key: "image_upload", label: "Upload image (optional)", type: "file", accept: "image/jpeg,image/png,image/gif,image/webp" },
         { key: "price", label: "Price (Rs.)", type: "number", required: true, min: 0, step: "0.01" },
         { key: "is_available", label: "Available to order", type: "checkbox" }
       ],
@@ -982,6 +987,7 @@ header('X-Content-Type-Options: nosniff');
         } else {
           input = document.createElement("input");
           input.type = field.type;
+          if (field.accept) input.accept = field.accept;
         }
 
         input.id = `field-${field.key}`;
@@ -1007,6 +1013,12 @@ header('X-Content-Type-Options: nosniff');
           wrapper.appendChild(hint);
         } else {
           wrapper.appendChild(input);
+          if (field.type === "file") {
+            const hint = document.createElement("span");
+            hint.className = "field-hint";
+            hint.textContent = "JPEG, PNG, GIF, or WebP; up to 5 MB. Uploads are saved in uploads/.";
+            wrapper.appendChild(hint);
+          }
         }
         holder.appendChild(wrapper);
       }
@@ -1063,9 +1075,12 @@ header('X-Content-Type-Options: nosniff');
     byId("editorForm").addEventListener("submit", async event => {
       event.preventDefault();
       const payload = {};
+      let imageUpload = null;
       for (const field of editorFields[editResource]) {
         const input = event.currentTarget.elements[field.key];
-        if (field.type === "checkbox") {
+        if (field.type === "file") {
+          imageUpload = input.files[0] || null;
+        } else if (field.type === "checkbox") {
           payload[field.key] = input.checked;
         } else if (field.key === "category_id") {
           payload[field.key] = input.value ? Number(input.value) : null;
@@ -1080,6 +1095,12 @@ header('X-Content-Type-Options: nosniff');
         }
       }
       try {
+        if (imageUpload) {
+          const form = new FormData();
+          form.append("image", imageUpload);
+          const uploadedImage = await api("menu_image", "POST", form);
+          payload.image_path = uploadedImage.image_path;
+        }
         await api(editResource, editId ? "PUT" : "POST", payload, editId);
         closeEditor();
         notify(editId ? "Changes saved." : "Added successfully.");

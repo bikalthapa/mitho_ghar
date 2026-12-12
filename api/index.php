@@ -408,7 +408,10 @@ try {
     $db = db();
     $resource = $_GET['resource'] ?? '';
     $method = strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET');
-    $body = in_array($method, ['POST', 'PUT', 'PATCH'], true) ? requestBody() : [];
+    $isMenuImageUpload = $resource === 'menu_image' && $method === 'POST';
+    $body = in_array($method, ['POST', 'PUT', 'PATCH'], true) && !$isMenuImageUpload
+        ? requestBody()
+        : [];
 
 
     if ($resource === 'bot') {
@@ -721,6 +724,90 @@ try {
             }
             success(['deleted' => true]);
         }
+    }
+
+    if ($resource === 'menu_image') {
+        if ($method !== 'POST') {
+            apiError(405, 'Menu images can only be uploaded with POST.');
+        }
+        requireUser(['admin']);
+        requireCsrf();
+
+        $file = $_FILES['image'] ?? null;
+        if (!is_array($file) || !isset($file['error']) || is_array($file['error'])) {
+            apiError(422, 'Select an image to upload.');
+        }
+        $uploadError = (int)$file['error'];
+        if ($uploadError !== UPLOAD_ERR_OK) {
+            if ($uploadError === UPLOAD_ERR_INI_SIZE || $uploadError === UPLOAD_ERR_FORM_SIZE) {
+                apiError(413, 'Image files must be 5 MB or smaller.');
+            }
+            if ($uploadError === UPLOAD_ERR_NO_FILE) {
+                apiError(422, 'Select an image to upload.');
+            }
+            if ($uploadError === UPLOAD_ERR_NO_TMP_DIR || $uploadError === UPLOAD_ERR_CANT_WRITE) {
+                error_log('PHP could not prepare the uploaded menu image.');
+                apiError(500, 'The server could not receive the image upload.');
+            }
+            apiError(400, 'The image upload did not complete.');
+        }
+
+        $temporaryPath = $file['tmp_name'] ?? '';
+        if (!is_string($temporaryPath) || !is_uploaded_file($temporaryPath)) {
+            apiError(400, 'The uploaded image is invalid.');
+        }
+        $fileSize = filesize($temporaryPath);
+        if ($fileSize === false || $fileSize < 1) {
+            apiError(422, 'The uploaded image is empty or invalid.');
+        }
+        if ($fileSize > 5 * 1024 * 1024) {
+            apiError(413, 'Image files must be 5 MB or smaller.');
+        }
+
+        $imageInfo = @getimagesize($temporaryPath);
+        $fileInfo = new finfo(FILEINFO_MIME_TYPE);
+        $mimeType = $fileInfo->file($temporaryPath);
+        $extensions = [
+            'image/jpeg' => 'jpg',
+            'image/png' => 'png',
+            'image/gif' => 'gif',
+            'image/webp' => 'webp',
+        ];
+        if (
+            $imageInfo === false ||
+            !isset($extensions[$mimeType]) ||
+            ($imageInfo['mime'] ?? '') !== $mimeType
+        ) {
+            apiError(422, 'Upload a valid JPEG, PNG, GIF, or WebP image.');
+        }
+        if (
+            $imageInfo[0] > 6000 ||
+            $imageInfo[1] > 6000 ||
+            ($imageInfo[0] * $imageInfo[1]) > 30000000
+        ) {
+            apiError(422, 'Image dimensions must not exceed 6000 pixels per side or 30 megapixels.');
+        }
+
+        $uploadDirectory = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'uploads';
+        if (!is_dir($uploadDirectory) &&
+            !mkdir($uploadDirectory, 0755, true) &&
+            !is_dir($uploadDirectory)) {
+            error_log('The menu image upload directory could not be created.');
+            apiError(500, 'The server could not prepare image storage.');
+        }
+        if (!is_writable($uploadDirectory)) {
+            error_log('The menu image upload directory is not writable.');
+            apiError(500, 'The server cannot save uploaded images.');
+        }
+
+        $filename = 'menu_' . bin2hex(random_bytes(16)) . '.' . $extensions[$mimeType];
+        $destination = $uploadDirectory . DIRECTORY_SEPARATOR . $filename;
+        if (!move_uploaded_file($temporaryPath, $destination)) {
+            error_log('The uploaded menu image could not be moved into storage.');
+            apiError(500, 'The server could not save the uploaded image.');
+        }
+
+        success(['image_path' => 'uploads/' . $filename], 201);
     }
 
     if ($resource === 'menu_items') {
