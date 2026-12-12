@@ -825,15 +825,11 @@ try {
 
     if ($resource === 'orders') {
         requireUser(['admin', 'staff']);
+        header('X-Bot-Mode: ' . BOT_MODE);
+        if (BOT_MODE === 'bridge' && defined('WORKER_URL')) {
+            header('X-Worker-URL: ' . rawurlencode(rtrim(WORKER_URL, '/')));
+        }
         if ($method === 'GET') {
-            if (BOT_MODE === 'bridge') {
-                try {
-                    syncCompletedRobotMissions($db);
-                } catch (ApiException $e) {
-                    error_log('Cloudflare Worker order-sync warning: ' . $e->getMessage());
-                    header('X-Bridge-Sync-Warning: ' . rawurlencode($e->getMessage()));
-                }
-            }
             $id = isset($_GET['id']) ? requireId() : null;
             $orders = getOrders($db, $id);
             if ($id !== null && !$orders) {
@@ -852,6 +848,9 @@ try {
 
             $bridgeMission = null;
             if (BOT_MODE === 'bridge' && $status === 'ready') {
+                if (!defined('WORKER_URL') || WORKER_URL === '') {
+                    apiError(503, 'Cloudflare Worker URL is not configured.');
+                }
                 $missionQuery = $db->prepare("
                     SELECT o.order_number, dt.table_number
                     FROM orders o
@@ -877,14 +876,18 @@ try {
                 apiError(404, 'Order not found.');
             }
 
+            $response = ['id' => $id, 'status' => $status];
             if ($bridgeMission !== null) {
-                enqueueRobotMission(
-                    $id,
-                    (string)$bridgeMission['order_number'],
-                    (int)substr((string)$bridgeMission['table_number'], 1)
-                );
+                $response['workerDispatch'] = [
+                    'url' => rtrim(WORKER_URL, '/') . '/internal/enqueue',
+                    'payload' => [
+                        'order_id' => (string)$id,
+                        'order_number' => (string)$bridgeMission['order_number'],
+                        'table_number' => (int)substr((string)$bridgeMission['table_number'], 1),
+                    ],
+                ];
             }
-            success(['id' => $id, 'status' => $status]);
+            success($response);
         }
         if ($method === 'DELETE') {
             requireUser(['admin']);

@@ -1,3 +1,39 @@
+<?php
+
+session_set_cookie_params([
+    'httponly' => true,
+    'secure' => !empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off',
+    'samesite' => 'Lax',
+]);
+session_start();
+
+require_once __DIR__ . '/config/database.php';
+
+$adminBridgeSecret = '';
+if (isset($_SESSION['user']) && is_array($_SESSION['user']) &&
+    ($_SESSION['user']['role'] ?? '') === 'admin' &&
+    defined('BRIDGE_SECRET')) {
+    $adminBridgeSecret = BRIDGE_SECRET;
+}
+
+$adminBootstrap = [
+    'botMode' => defined('BOT_MODE') ? BOT_MODE : 'direct',
+    'workerUrl' => defined('WORKER_URL') ? rtrim(WORKER_URL, '/') : '',
+    'bridgeSecret' => $adminBridgeSecret,
+];
+$adminBootstrapJson = json_encode(
+    $adminBootstrap,
+    JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT
+);
+if ($adminBootstrapJson === false) {
+    error_log('Could not encode the admin dashboard bootstrap settings.');
+    http_response_code(500);
+    exit('The dashboard could not be loaded.');
+}
+
+header('Cache-Control: no-store');
+header('X-Content-Type-Options: nosniff');
+?>
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -307,6 +343,7 @@
   <div class="toast" id="toast" hidden></div>
 
   <script>
+    const SERVER_CONFIG = <?= $adminBootstrapJson ?>;
     const API_URL = "api/index.php";
     const viewInfo = {
       overview: ["Overview", "A quick look at restaurant activity."],
@@ -325,6 +362,9 @@
     let toastTimer;
     let botStatusTimer = null;
     let botStatusRequestInFlight = false;
+    let botMode = SERVER_CONFIG.botMode;
+    let workerBaseUrl = SERVER_CONFIG.workerUrl;
+    let workerBridgeSecret = SERVER_CONFIG.bridgeSecret;
 
     const byId = id => document.getElementById(id);
     const escapeHtml = value => String(value ?? "").replace(/[&<>"']/g, char => ({
@@ -347,11 +387,12 @@
       if (method !== "GET" && csrfToken) headers["X-CSRF-Token"] = csrfToken;
 
       const response = await fetch(`${API_URL}?${params}`, options);
-      const bridgeSyncWarning = response.headers.get("X-Bridge-Sync-Warning");
-      if (bridgeSyncWarning) {
-        const warning = decodeURIComponent(bridgeSyncWarning);
-        notify(`Orders loaded, but Worker sync failed: ${warning}`, true);
+      const responseBotMode = response.headers.get("X-Bot-Mode");
+      if (responseBotMode === "direct" || responseBotMode === "bridge") {
+        botMode = responseBotMode;
       }
+      const responseWorkerUrl = response.headers.get("X-Worker-URL");
+      if (responseWorkerUrl) workerBaseUrl = decodeURIComponent(responseWorkerUrl);
 
       let payload;
       try {
@@ -363,6 +404,73 @@
         throw new Error(payload.error?.message || "The request could not be completed.");
       }
       return payload.data;
+    }
+
+    async function workerRequest(path, method = "GET", data = null) {
+      if (botMode !== "bridge" || !workerBaseUrl) {
+        throw new Error("Worker bridge settings are unavailable from the API.");
+      }
+      if (!workerBridgeSecret.trim()) {
+        throw new Error("Worker bridge secret is missing from the admin PHP configuration.");
+      }
+
+      const headers = {
+        Accept: "application/json",
+        "X-Bridge-Secret": workerBridgeSecret.trim()
+      };
+      const options = { method, headers };
+      if (data !== null) {
+        headers["Content-Type"] = "application/json";
+        options.body = JSON.stringify(data);
+      }
+
+      let response;
+      try {
+        response = await fetch(`${workerBaseUrl}${path}`, options);
+      } catch (error) {
+        throw new Error(`Could not connect to the Worker from this browser. Check Worker CORS and URL settings. ${error.message}`);
+      }
+
+      let payload;
+      try {
+        payload = await response.json();
+      } catch {
+        throw new Error(`Worker returned a non-JSON response (HTTP ${response.status}).`);
+      }
+      if (!response.ok || payload.ok !== true) {
+        const detail = typeof payload.error === "string"
+          ? payload.error
+          : payload.error?.message || "Request rejected";
+        throw new Error(`Worker HTTP ${response.status}: ${detail}`);
+      }
+      return payload;
+    }
+
+    async function syncCompletedWorkerMissions() {
+      const result = await workerRequest("/internal/completed?limit=50");
+      if (!Array.isArray(result.missions)) {
+        throw new Error("Worker returned an invalid completed-missions response.");
+      }
+      if (result.missions.length === 0) {
+        notify("No completed Worker deliveries need syncing.");
+        return;
+      }
+
+      const missionIds = [];
+      for (const mission of result.missions) {
+        const orderId = Number(mission.order_id);
+        if (typeof mission.id !== "string" || !mission.id ||
+            mission.status !== "served" ||
+            !Number.isSafeInteger(orderId) || orderId < 1) {
+          throw new Error("Worker returned an invalid completed mission.");
+        }
+        await api("orders", "PATCH", { status: "served" }, orderId);
+        missionIds.push(mission.id);
+      }
+
+      await workerRequest("/internal/ack", "POST", { ids: missionIds });
+      notify(`Synced ${missionIds.length} completed Worker delivery(s).`);
+      await showView(currentView);
     }
 
     function notify(message, isError = false) {
@@ -379,6 +487,8 @@
         clearInterval(botStatusTimer);
         botStatusTimer = null;
       }
+      workerBridgeSecret = "";
+      SERVER_CONFIG.bridgeSecret = "";
       byId("dashboard").hidden = true;
       byId("loginScreen").hidden = false;
     }
@@ -425,6 +535,10 @@
           throw new Error("This dashboard is for administrator accounts.");
         }
         csrfToken = result.csrf_token;
+        if (SERVER_CONFIG.botMode === "bridge" && !workerBridgeSecret) {
+          window.location.reload();
+          return;
+        }
         showDashboard(result.user);
         await showView("overview");
       } catch (error) {
@@ -579,27 +693,62 @@
             <td>${escapeHtml(order.table_number || "—")}</td>
             <td>${(order.items || []).map(item => `${escapeHtml(item.quantity)} × ${escapeHtml(item.item_name)}`).join("<br>")}</td>
             <td>${money(order.total)}</td>
-            <td>${statusControl(order)}</td>
+            <td>${statusControl(order, allowDelete)}</td>
             ${allowDelete ? `<td><button class="danger-btn" data-delete-order="${Number(order.id)}" type="button">Delete</button></td>` : ""}
           </tr>`).join("")}</tbody>
       </table></div>`;
     }
 
-    function statusControl(order) {
+    function statusControl(order, allowWorkerDispatch) {
+      const tableNumber = /^T0[1-4]$/.test(order.table_number || "")
+        ? Number(order.table_number.slice(1))
+        : 0;
+      const dispatchButton = allowWorkerDispatch && botMode === "bridge" &&
+        order.status === "ready" && tableNumber > 0
+        ? `<button class="quiet-btn" data-dispatch-order="${Number(order.id)}" type="button">Send to bot</button>`
+        : "";
       return `<select class="status-select" data-order-status="${Number(order.id)}" aria-label="Status for ${escapeHtml(order.order_number)}">
         ${statusOptions.map(status => `<option value="${status}" ${status === order.status ? "selected" : ""}>${status}</option>`).join("")}
-      </select>`;
+      </select>${dispatchButton}`;
     }
 
     function bindOrderStatusActions(allowDelete) {
       document.querySelectorAll("[data-order-status]").forEach(select => {
         select.addEventListener("change", async () => {
+          if (select.value === "ready" && botMode === "bridge" && !workerBridgeSecret.trim()) {
+            notify("Worker bridge secret is missing from the admin PHP configuration.", true);
+            return;
+          }
           try {
-            await api("orders", "PATCH", { status: select.value }, select.dataset.orderStatus);
-            notify("Order status updated.");
+            const result = await api("orders", "PATCH", { status: select.value }, select.dataset.orderStatus);
+            if (result.workerDispatch) {
+              await workerRequest("/internal/enqueue", "POST", result.workerDispatch.payload);
+            }
+            notify(result.workerDispatch
+              ? "Order marked Ready and sent to the Worker."
+              : "Order status updated.");
           } catch (error) {
             notify(error.message, true);
             showView(currentView);
+          }
+        });
+      });
+      document.querySelectorAll("[data-dispatch-order]").forEach(button => {
+        button.addEventListener("click", async () => {
+          try {
+            const result = await api(
+              "orders",
+              "PATCH",
+              { status: "ready" },
+              button.dataset.dispatchOrder
+            );
+            if (!result.workerDispatch) {
+              throw new Error("The API did not provide Worker dispatch details.");
+            }
+            await workerRequest("/internal/enqueue", "POST", result.workerDispatch.payload);
+            notify("Order sent to the Worker.");
+          } catch (error) {
+            notify(error.message, true);
           }
         });
       });
@@ -620,10 +769,26 @@
     }
 
     function renderOrders(orders) {
-      byId("content").innerHTML = `<section class="panel">
+      const bridgePanel = botMode === "bridge" ? `
+        <section class="panel" style="margin-bottom:18px">
+          <div class="panel-head">
+            <div><h2>Worker bridge</h2><p>Configured by the server for this authenticated admin session.</p></div>
+            <button class="quiet-btn" id="syncWorkerMissions" type="button">Sync completed deliveries</button>
+          </div>
+        </section>` : "";
+      byId("content").innerHTML = `${bridgePanel}<section class="panel">
         <div class="panel-head"><div><h2>All orders</h2><p>Change an order's status as it moves through the kitchen.</p></div></div>
         ${orders.length ? orderTable(orders, true) : '<div class="empty">No orders have been placed yet.</div>'}
       </section>`;
+      if (botMode === "bridge") {
+        byId("syncWorkerMissions").addEventListener("click", async () => {
+          try {
+            await syncCompletedWorkerMissions();
+          } catch (error) {
+            notify(error.message, true);
+          }
+        });
+      }
       bindOrderStatusActions(true);
     }
 
