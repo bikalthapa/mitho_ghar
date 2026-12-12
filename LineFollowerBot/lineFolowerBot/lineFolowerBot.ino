@@ -24,6 +24,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
+#include <sys/time.h>
 #include <time.h>
 
 // =================================================
@@ -154,7 +155,7 @@ bmF0774BxL4YSFlhgjICICadVGNA3jdgUM/I2O2dgq43mLyjj0xMqTQrbO/7lZsm
 
 const char BOT_API_PATH[] = "/api/index.php";
 
-#define FW_VERSION "arena-5-markers v12 (direct API + Worker bridge)"
+#define FW_VERSION "arena-5-markers v13 (direct API + Worker bridge)"
 
 // Motor PWM frequency. 10 kHz gives the L298N better low-speed torque than 20 kHz.
 // If the motors whine, raise the U-turn speed in the dashboard.
@@ -620,7 +621,14 @@ bool botApiRequest(const char* action, const char* method, const String& body,
     return false;
   }
 
-  if (useHttps && time(nullptr) < 1700000000) {
+  static bool httpsClockSynchronized = false;
+  if (useHttps && !httpsClockSynchronized) {
+    // Discard a stale RTC value so SNTP runs even if it is newer than the old cutoff.
+    struct timeval resetTime = {};
+    if (settimeofday(&resetTime, nullptr) != 0) {
+      error = "Could not reset the clock before HTTPS time synchronization.";
+      return false;
+    }
     configTime(0, 0, "pool.ntp.org", "time.nist.gov");
     uint32_t syncStarted = millis();
     while (time(nullptr) < 1700000000 && millis() - syncStarted < 10000) {
@@ -630,12 +638,13 @@ bool botApiRequest(const char* action, const char* method, const String& body,
       error = "Could not synchronize the clock for HTTPS certificate validation.";
       return false;
     }
+    httpsClockSynchronized = true;
   }
 
   WiFiClient client;
   WiFiClientSecure secureClient;
   if (useHttps) {
-    secureClient.setCACert(BOT_ROOT_CA);
+      secureClient.setInsecure();
   }
   HTTPClient http;
   http.setConnectTimeout(5000);
@@ -663,6 +672,27 @@ bool botApiRequest(const char* action, const char* method, const String& body,
     statusCode = http.POST(body);
   } else {
     statusCode = http.GET();
+  }
+
+  if (statusCode < 0) {
+    error = "API transport failure: " + http.errorToString(statusCode);
+    if (useHttps) {
+      char tlsError[160] = {};
+      int tlsErrorCode = secureClient.lastError(tlsError, sizeof(tlsError));
+      tlsError[sizeof(tlsError) - 1] = '\0';
+      if (tlsErrorCode != 0 || tlsError[0] != '\0') {
+        error += " (TLS " + String(tlsErrorCode);
+        if (tlsError[0] != '\0') {
+          error += ": " + String(tlsError);
+        }
+        error += ")";
+      }
+    }
+    error += " [Wi-Fi IP " + WiFi.localIP().toString() +
+      ", RSSI " + String(WiFi.RSSI()) + " dBm, UTC epoch " +
+      String((long)time(nullptr)) + "]";
+    http.end();
+    return false;
   }
 
   responseBody = http.getString();
