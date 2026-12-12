@@ -1,34 +1,19 @@
 const BOT_ID = "waiterbot-01";
 
-const ALLOWED_ORIGINS = [
-  "https://mithoghar.free.je",
-  "http://mithoghar.free.je",
-  "http://localhost:8080",
-  "http://127.0.0.1:5500",
-];
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Bridge-Secret, Accept",
+  "Access-Control-Max-Age": "86400",
+};
 
-function corsHeaders(request) {
-  const origin = request.headers.get("Origin") || "";
-  const allowOrigin = ALLOWED_ORIGINS.includes(origin) ? origin : ALLOWED_ORIGINS[0];
-
-  return {
-    "Access-Control-Allow-Origin": allowOrigin,
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Bridge-Secret, Accept",
-    "Access-Control-Max-Age": "86400",
-    "Vary": "Origin",
-  };
-}
-
-function json(data, status = 200, request = null) {
-  const headers = {
-    "Cache-Control": "no-store",
-    ...(request ? corsHeaders(request) : {}),
-  };
-
+function json(data, status = 200) {
   return Response.json(data, {
     status,
-    headers,
+    headers: {
+      "Cache-Control": "no-store",
+      ...CORS_HEADERS,
+    },
   });
 }
 
@@ -77,7 +62,7 @@ export default {
     if (method === "OPTIONS") {
       return new Response(null, {
         status: 204,
-        headers: corsHeaders(request),
+        headers: CORS_HEADERS,
       });
     }
 
@@ -93,18 +78,18 @@ export default {
           service: "waiterbot-bridge",
           database: "connected",
           missions: result.total,
-        }, 200, request);
+        });
       }
 
       // PHP: SEND READY ORDER
       if (path === "/internal/enqueue" && method === "POST") {
         if (!authorized(request, env, "php")) {
-          return json({ error: "Unauthorized" }, 401, request);
+          return json({ error: "Unauthorized" }, 401);
         }
 
         const parsed = await parseJsonBody(request);
         if (!parsed.ok) {
-          return json({ error: parsed.error }, 400, request);
+          return json({ error: parsed.error }, 400);
         }
         const body = parsed.data;
 
@@ -114,12 +99,12 @@ export default {
           !Number.isInteger(tableNum) ||
           tableNum < 1
         ) {
-          return json({ error: "Invalid order data" }, 400, request);
+          return json({ error: "Invalid order data" }, 400);
         }
 
         const orderId = String(body.order_id);
         if (orderId.length > 64) {
-          return json({ error: "Invalid order ID" }, 400, request);
+          return json({ error: "Invalid order ID" }, 400);
         }
 
         await env.DB.prepare(`
@@ -143,13 +128,13 @@ export default {
           WHERE order_id = ?
         `).bind(orderId).first();
 
-        return json({ ok: true, mission }, 200, request);
+        return json({ ok: true, mission });
       }
 
       // ESP32: GET NEXT MISSION
       if (path === "/v1/robot/tasks" && method === "GET") {
         if (!authorized(request, env, "bot")) {
-          return json({ error: "Unauthorized" }, 401, request);
+          return json({ error: "Unauthorized" }, 401);
         }
 
         // Resume an existing mission after reconnection.
@@ -185,18 +170,18 @@ export default {
         return json({
           ok: true,
           task: task || null,
-        }, 200, request);
+        });
       }
 
       // ESP32: REPORT DELIVERY
       if (path === "/v1/robot/complete" && method === "POST") {
         if (!authorized(request, env, "bot")) {
-          return json({ error: "Unauthorized" }, 401, request);
+          return json({ error: "Unauthorized" }, 401);
         }
 
         const parsed = await parseJsonBody(request);
         if (!parsed.ok) {
-          return json({ error: parsed.error }, 400, request);
+          return json({ error: parsed.error }, 400);
         }
         const body = parsed.data;
 
@@ -204,7 +189,7 @@ export default {
           typeof body.task_id !== "string" ||
           !["served", "failed"].includes(body.result)
         ) {
-          return json({ error: "Invalid completion data" }, 400, request);
+          return json({ error: "Invalid completion data" }, 400);
         }
 
         const result = await env.DB.prepare(`
@@ -227,19 +212,19 @@ export default {
           `).bind(body.task_id, BOT_ID).first();
 
           if (existing && existing.status === body.result) {
-            return json({ ok: true, duplicate: true }, 200, request);
+            return json({ ok: true, duplicate: true });
           }
 
-          return json({ error: "Mission not found" }, 409, request);
+          return json({ error: "Mission not found" }, 409);
         }
 
-        return json({ ok: true }, 200, request);
+        return json({ ok: true });
       }
 
       // PHP: GET COMPLETED MISSIONS
       if (path === "/internal/completed" && method === "GET") {
         if (!authorized(request, env, "php")) {
-          return json({ error: "Unauthorized" }, 401, request);
+          return json({ error: "Unauthorized" }, 401);
         }
 
         const limit = Math.min(
@@ -259,18 +244,18 @@ export default {
         return json({
           ok: true,
           missions: result.results,
-        }, 200, request);
+        });
       }
 
       // PHP: ACKNOWLEDGE MYSQL SYNC
       if (path === "/internal/ack" && method === "POST") {
         if (!authorized(request, env, "php")) {
-          return json({ error: "Unauthorized" }, 401, request);
+          return json({ error: "Unauthorized" }, 401);
         }
 
         const parsed = await parseJsonBody(request);
         if (!parsed.ok) {
-          return json({ error: parsed.error }, 400, request);
+          return json({ error: parsed.error }, 400);
         }
         const body = parsed.data;
 
@@ -279,7 +264,7 @@ export default {
           body.ids.length > 50 ||
           !body.ids.every(id => typeof id === "string")
         ) {
-          return json({ error: "Invalid IDs" }, 400, request);
+          return json({ error: "Invalid IDs" }, 400);
         }
 
         const now = Math.floor(Date.now() / 1000);
@@ -298,17 +283,17 @@ export default {
           );
         }
 
-        return json({ ok: true }, 200, request);
+        return json({ ok: true });
       }
 
-      return json({ error: "Endpoint not found" }, 404, request);
+      return json({ error: "Endpoint not found" }, 404);
     } catch (error) {
       console.error("Worker error:", error);
 
       return json({
         ok: false,
         error: "Internal server error",
-      }, 500, request);
+      }, 500);
     }
   },
 };

@@ -11,7 +11,7 @@ require_once __DIR__ . '/config/database.php';
 
 $adminBridgeSecret = '';
 if (isset($_SESSION['user']) && is_array($_SESSION['user']) &&
-    ($_SESSION['user']['role'] ?? '') === 'admin' &&
+    in_array($_SESSION['user']['role'] ?? '', ['admin', 'staff'], true) &&
     defined('BRIDGE_SECRET')) {
     $adminBridgeSecret = BRIDGE_SECRET;
 }
@@ -80,16 +80,13 @@ header('X-Content-Type-Options: nosniff');
       background: var(--paper);
       box-shadow: 0 20px 55px #25282012;
     }
-    .brand-mark {
-      display: grid;
+    .brand-logo {
+      display: block;
       width: 46px;
       height: 46px;
-      place-items: center;
       border-radius: 15px;
-      background: var(--accent);
-      color: white;
-      font-size: 24px;
-      font-weight: 800;
+      object-fit: contain;
+      background: #fff;
     }
     .login-card h1 { margin: 20px 0 6px; font-size: 25px; }
     .login-card > p { margin: 0 0 25px; color: var(--muted); font-size: 14px; }
@@ -140,7 +137,7 @@ header('X-Content-Type-Options: nosniff');
       backdrop-filter: blur(12px);
     }
     .top-brand { display: flex; align-items: center; gap: 11px; font-weight: 800; }
-    .top-brand .brand-mark { width: 36px; height: 36px; border-radius: 11px; font-size: 19px; }
+    .top-brand .brand-logo { width: 36px; height: 36px; border-radius: 11px; }
     .top-brand small { display: block; margin-top: 2px; color: var(--muted); font-size: 11px; font-weight: 500; }
     .top-actions { display: flex; align-items: center; gap: 14px; }
     .user-name { color: var(--muted); font-size: 13px; }
@@ -162,6 +159,7 @@ header('X-Content-Type-Options: nosniff');
       font-size: 13px;
       font-weight: 650;
     }
+    .nav-btn[hidden] { display: none; }
     .nav-btn:hover { background: #f1f0eb; }
     .nav-btn.active { background: #f7e9e3; color: var(--accent-dark); }
     .nav-icon { width: 18px; text-align: center; font-size: 16px; }
@@ -193,6 +191,8 @@ header('X-Content-Type-Options: nosniff');
     tr:last-child td { border-bottom: 0; }
     .row-title { color: var(--ink); font-weight: 750; }
     .subtle { display: block; margin-top: 4px; color: var(--muted); font-size: 11px; }
+    .order-note { display: block; margin-top: 6px; color: #5f534d; font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .order-note strong { color: var(--accent-dark); }
     .actions { display: flex; align-items: center; gap: 7px; white-space: nowrap; }
     .actions button { min-height: 31px; padding: 6px 9px; font-size: 11px; }
     .status-select { min-width: 112px; padding: 7px 8px; border: 1px solid var(--line); border-radius: 8px; background: white; color: var(--ink); font-size: 11px; }
@@ -203,14 +203,22 @@ header('X-Content-Type-Options: nosniff');
     .modal-backdrop { position: fixed; z-index: 10; inset: 0; display: grid; place-items: center; padding: 20px; background: #1e211cb8; }
     .modal-backdrop[hidden] { display: none; }
     .modal-card { width: min(100%, 520px); max-height: min(90vh, 760px); overflow: auto; padding: 22px; border-radius: 16px; background: white; box-shadow: 0 25px 90px #0003; }
-    .qr-modal { width: min(100%, 430px); text-align: center; }
-    .qr-modal .modal-head { text-align: left; }
+    .qr-modal { box-sizing: border-box; width: min(100%, 480px); max-height: 94vh; padding: 12px; text-align: center; }
+    .qr-modal .modal-head { margin-bottom: 8px; text-align: left; }
     .qr-modal .modal-head p { margin: 5px 0 0; color: var(--muted); font-size: 12px; }
-    .qr-preview { display: grid; min-height: 270px; place-items: center; margin: 8px 0 15px; padding: 18px; border: 1px solid var(--line); border-radius: 14px; background: #fbfbf8; }
-    .qr-preview img { width: min(100%, 250px); height: auto; aspect-ratio: 1; background: white; image-rendering: pixelated; }
+    .qr-print-card { padding: 12px; border: 1px solid #e7ddd3; border-radius: 18px; background: #fffdf9; }
+    .qr-brand { display: flex; align-items: center; justify-content: center; gap: 10px; text-align: left; }
+    .qr-brand img { width: 40px; height: 40px; border-radius: 10px; object-fit: contain; background: white; }
+    .qr-brand-copy strong { display: block; color: var(--ink); font-family: Georgia, serif; font-size: 20px; }
+    .qr-brand-copy span { display: block; margin-top: 3px; color: var(--muted); font-size: 11px; letter-spacing: .12em; text-transform: uppercase; }
+    .qr-divider { height: 1px; margin: 8px 0; background: #e9e1d9; }
+    .qr-instruction { margin: 0 0 6px; color: var(--accent-dark); font-size: 12px; font-weight: 800; letter-spacing: .14em; text-transform: uppercase; }
+    .qr-preview { display: grid; min-height: 0; place-items: center; margin: 4px 0 6px; padding: 6px; border: 1px solid var(--line); border-radius: 14px; background: #fbfbf8; }
+    .qr-preview img { width: min(100%, 175px); height: auto; aspect-ratio: 1; background: white; image-rendering: pixelated; }
     .qr-error { color: var(--red); font-size: 13px; }
-    .qr-label { margin-top: 6px; color: var(--ink); font-size: 14px; font-weight: 850; letter-spacing: .12em; }
-    .qr-url { margin: 8px 0 17px; color: var(--muted); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+    .qr-label { margin-top: 4px; color: var(--ink); font-size: 14px; font-weight: 850; letter-spacing: .12em; }
+    .qr-url { margin: 4px 0 6px; color: var(--muted); font-size: 10px; line-height: 1.4; overflow-wrap: anywhere; }
+    .qr-footer { margin: 0; color: var(--muted); font-size: 9px; letter-spacing: .08em; }
     .qr-actions { display: flex; justify-content: center; gap: 9px; }
     .qr-actions a { display: inline-flex; align-items: center; text-decoration: none; }
     .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 15px; margin-bottom: 20px; }
@@ -223,11 +231,16 @@ header('X-Content-Type-Options: nosniff');
     .back-link:hover { color: var(--accent); }
 
     @media print {
+      @page { margin: 12mm; }
       body > *:not(#qrModal) { display: none !important; }
-      #qrModal { position: static; display: grid !important; padding: 0; background: white; }
-      #qrModal .qr-modal { width: 100%; max-height: none; overflow: visible; border: 0; box-shadow: none; }
+      #qrModal { position: static; display: block !important; padding: 0; background: white; }
+      #qrModal .qr-modal { width: 100%; max-height: none; overflow: visible; padding: 0; border: 0; box-shadow: none; }
       #qrModal .modal-head button, #qrModal .qr-actions { display: none; }
-      #qrModal .qr-preview { border: 0; background: white; }
+      #qrModal .qr-print-card { width: min(100%, 105mm); margin: 0 auto; padding: 9mm; border: 1px solid #c9b8a8; border-radius: 5mm; background: #fffdf9; break-inside: avoid; }
+      #qrModal .qr-brand img { width: 18mm; height: 18mm; }
+      #qrModal .qr-preview { min-height: 0; margin: 5mm auto; padding: 0; border: 0; background: white; }
+      #qrModal .qr-preview img { width: 65mm; height: 65mm; max-width: 100%; }
+      #qrModal .qr-url { font-size: 9pt; }
     }
 
     @media (max-width: 850px) {
@@ -254,9 +267,9 @@ header('X-Content-Type-Options: nosniff');
 <body>
   <section class="login-wrap" id="loginScreen">
     <form class="login-card" id="loginForm">
-      <div class="brand-mark">म</div>
+      <img class="brand-logo" src="assets/Images/logo.jpeg" alt="Mitho Ghar logo">
       <h1>Restaurant dashboard</h1>
-      <p>Sign in with your Mitho Ghar administrator account.</p>
+      <p>Sign in with your Mitho Ghar administrator or staff account.</p>
       <div class="field">
         <label for="loginUsername">Username</label>
         <input id="loginUsername" name="username" autocomplete="username" required>
@@ -273,7 +286,7 @@ header('X-Content-Type-Options: nosniff');
   <div id="dashboard" hidden>
     <header class="topbar">
       <div class="top-brand">
-        <div class="brand-mark">म</div>
+        <img class="brand-logo" src="assets/Images/logo.jpeg" alt="Mitho Ghar logo">
         <div>Mitho Ghar<small>Restaurant management</small></div>
       </div>
       <div class="top-actions">
@@ -324,16 +337,28 @@ header('X-Content-Type-Options: nosniff');
       <div class="modal-head">
         <div>
           <h2 id="qrModalTitle">Table QR code</h2>
-          <p>Scan to open the menu for this table.</p>
+          <p>Branded table menu card</p>
         </div>
         <button class="close-btn" id="closeQrModal" type="button" aria-label="Close QR code">×</button>
       </div>
-      <div class="qr-preview">
-        <img id="qrImage" alt="Table menu QR code">
-        <p class="qr-error" id="qrError" hidden>QR code could not be generated.</p>
+      <div class="qr-print-card">
+        <div class="qr-brand">
+          <img src="assets/Images/logo.jpeg" alt="">
+          <div class="qr-brand-copy">
+            <strong>Mitho Ghar</strong>
+            <span>A taste of home</span>
+          </div>
+        </div>
+        <div class="qr-divider"></div>
+        <p class="qr-instruction">Scan to view our menu</p>
+        <div class="qr-preview">
+          <img id="qrImage" alt="Table menu QR code">
+          <p class="qr-error" id="qrError" hidden>QR code could not be generated.</p>
+        </div>
+        <div class="qr-label" id="qrLabel"></div>
+        <p class="qr-url" id="qrMenuUrl"></p>
+        <p class="qr-footer">Freshly prepared · Made with care</p>
       </div>
-      <div class="qr-label" id="qrLabel"></div>
-      <p class="qr-url" id="qrMenuUrl"></p>
       <div class="qr-actions">
         <a class="quiet-btn" id="downloadQr" href="#" download>Download SVG</a>
         <button class="primary-btn" id="printQr" type="button">Print QR</button>
@@ -498,15 +523,20 @@ header('X-Content-Type-Options: nosniff');
       byId("loginScreen").hidden = true;
       byId("dashboard").hidden = false;
       byId("userName").textContent = user.name || user.username;
+      document.querySelectorAll(".nav-btn").forEach(button => {
+        button.hidden = user.role === "staff" && button.dataset.view !== "orders";
+      });
     }
 
     async function checkSession() {
       try {
         const session = await api("auth");
-        if (session.user && session.user.role === "admin") {
+        if (session.user && ["admin", "staff"].includes(session.user.role)) {
           csrfToken = session.csrf_token || "";
           showDashboard(session.user);
-          await showView("overview");
+          const view = getViewFromUrl();
+          updateViewUrl(view, true);
+          await showView(view);
           return;
         }
         if (session.user) {
@@ -528,11 +558,11 @@ header('X-Content-Type-Options: nosniff');
           username: form.get("username"),
           password: form.get("password")
         });
-        if (result.user.role !== "admin") {
+        if (!["admin", "staff"].includes(result.user.role)) {
           csrfToken = result.csrf_token;
           await api("auth", "POST", {}, null, "logout");
           csrfToken = "";
-          throw new Error("This dashboard is for administrator accounts.");
+          throw new Error("This dashboard is for administrator or staff accounts.");
         }
         csrfToken = result.csrf_token;
         if (SERVER_CONFIG.botMode === "bridge" && !workerBridgeSecret) {
@@ -540,7 +570,9 @@ header('X-Content-Type-Options: nosniff');
           return;
         }
         showDashboard(result.user);
-        await showView("overview");
+        const view = getViewFromUrl();
+        updateViewUrl(view, true);
+        await showView(view);
       } catch (error) {
         notify(error.message, true);
       }
@@ -559,10 +591,41 @@ header('X-Content-Type-Options: nosniff');
     });
 
     document.querySelectorAll(".nav-btn").forEach(button => {
-      button.addEventListener("click", () => showView(button.dataset.view));
+      button.addEventListener("click", () => showView(button.dataset.view, true));
     });
 
-    async function showView(view) {
+    function getViewFromUrl() {
+      if (currentUser && currentUser.role === "staff") {
+        return "orders";
+      }
+      const requestedView = new URLSearchParams(window.location.search).get("view");
+      return Object.prototype.hasOwnProperty.call(viewInfo, requestedView)
+        ? requestedView
+        : "overview";
+    }
+
+    function updateViewUrl(view, replace = false) {
+      const url = new URL(window.location.href);
+      if (view === "overview") {
+        url.searchParams.delete("view");
+      } else {
+        url.searchParams.set("view", view);
+      }
+      if (url.href === window.location.href) return;
+
+      const method = replace ? "replaceState" : "pushState";
+      window.history[method]({ view }, "", url);
+    }
+
+    async function showView(view, updateUrl = false) {
+      if (currentUser && currentUser.role === "staff" && view !== "orders") {
+        view = "orders";
+        updateUrl = true;
+      }
+      if (!Object.prototype.hasOwnProperty.call(viewInfo, view)) {
+        view = "overview";
+      }
+      if (updateUrl) updateViewUrl(view);
       if (botStatusTimer !== null) {
         clearInterval(botStatusTimer);
         botStatusTimer = null;
@@ -600,6 +663,14 @@ header('X-Content-Type-Options: nosniff');
       }
     }
 
+    window.addEventListener("popstate", () => {
+      if (currentUser) {
+        const view = getViewFromUrl();
+        updateViewUrl(view, true);
+        showView(view);
+      }
+    });
+
     async function renderOverview() {
       const [orders, items, categories, tables, botStatus] = await Promise.all([
         api("orders"), api("menu_items"), api("categories"), api("dining_tables"),
@@ -626,7 +697,7 @@ header('X-Content-Type-Options: nosniff');
           ${recent.length ? orderTable(recent, false) : '<div class="empty">No orders yet. New customer orders will show here.</div>'}
         </section>`;
       renderBotStatus(botStatus);
-      byId("content").querySelector("[data-go-orders]").addEventListener("click", () => showView("orders"));
+      byId("content").querySelector("[data-go-orders]").addEventListener("click", () => showView("orders", true));
       bindOrderStatusActions(false);
     }
 
@@ -684,16 +755,16 @@ header('X-Content-Type-Options: nosniff');
       }
     }
 
-    function orderTable(orders, allowDelete) {
+    function orderTable(orders, allowDelete, allowWorkerDispatch = allowDelete) {
       return `<div class="table-wrap"><table>
         <thead><tr><th>Order</th><th>Table</th><th>Items</th><th>Total</th><th>Status</th>${allowDelete ? "<th></th>" : ""}</tr></thead>
         <tbody>${orders.map(order => `
           <tr>
-            <td><span class="row-title">${escapeHtml(order.order_number)}</span><span class="subtle">${escapeHtml(order.created_at || "")}</span></td>
+            <td><span class="row-title">${escapeHtml(order.order_number)}</span><span class="subtle">${escapeHtml(order.created_at || "")}</span>${order.notes ? `<span class="order-note"><strong>Note:</strong> ${escapeHtml(order.notes)}</span>` : ""}</td>
             <td>${escapeHtml(order.table_number || "—")}</td>
             <td>${(order.items || []).map(item => `${escapeHtml(item.quantity)} × ${escapeHtml(item.item_name)}`).join("<br>")}</td>
             <td>${money(order.total)}</td>
-            <td>${statusControl(order, allowDelete)}</td>
+            <td>${statusControl(order, allowWorkerDispatch)}</td>
             ${allowDelete ? `<td><button class="danger-btn" data-delete-order="${Number(order.id)}" type="button">Delete</button></td>` : ""}
           </tr>`).join("")}</tbody>
       </table></div>`;
@@ -769,16 +840,17 @@ header('X-Content-Type-Options: nosniff');
     }
 
     function renderOrders(orders) {
+      const isAdmin = currentUser.role === "admin";
       const bridgePanel = botMode === "bridge" ? `
         <section class="panel" style="margin-bottom:18px">
           <div class="panel-head">
-            <div><h2>Worker bridge</h2><p>Configured by the server for this authenticated admin session.</p></div>
+            <div><h2>Worker bridge</h2><p>Configured by the server for this authenticated session.</p></div>
             <button class="quiet-btn" id="syncWorkerMissions" type="button">Sync completed deliveries</button>
           </div>
         </section>` : "";
       byId("content").innerHTML = `${bridgePanel}<section class="panel">
         <div class="panel-head"><div><h2>All orders</h2><p>Change an order's status as it moves through the kitchen.</p></div></div>
-        ${orders.length ? orderTable(orders, true) : '<div class="empty">No orders have been placed yet.</div>'}
+        ${orders.length ? orderTable(orders, isAdmin, true) : '<div class="empty">No orders have been placed yet.</div>'}
       </section>`;
       if (botMode === "bridge") {
         byId("syncWorkerMissions").addEventListener("click", async () => {
@@ -789,7 +861,7 @@ header('X-Content-Type-Options: nosniff');
           }
         });
       }
-      bindOrderStatusActions(true);
+      bindOrderStatusActions(isAdmin);
     }
 
     function renderMenu(items, categories) {
