@@ -152,10 +152,12 @@ bmF0774BxL4YSFlhgjICICadVGNA3jdgUM/I2O2dgq43mLyjj0xMqTQrbO/7lZsm
 // NVS keys and namespace must be <= 15 characters
 #define NVS_NAMESPACE "linebot"
 #define BOT_HEARTBEAT_INTERVAL_MS 15000
+#define WIFI_RETRY_INTERVAL_MS 15000
+#define WIFI_CONNECT_TIMEOUT_MS 20000
 
 const char BOT_API_PATH[] = "/api/index.php";
 
-#define FW_VERSION "arena-5-markers v13 (direct API + Worker bridge)"
+#define FW_VERSION "arena-5-markers v14 (AP-safe Wi-Fi reconnect)"
 
 // Motor PWM frequency. 10 kHz gives the L298N better low-speed torque than 20 kHz.
 // If the motors whine, raise the U-turn speed in the dashboard.
@@ -239,6 +241,9 @@ String activeWorkerTaskId;
 bool orderServePending = false;
 uint32_t lastOrderRetry = 0;
 uint32_t lastWiFiRetry = 0;
+uint32_t stationConnectStartedAt = 0;
+bool stationReconnectRequested = false;
+bool stationConnectPending = false;
 String startError;
 bool testMovementMode = false;
 
@@ -1966,14 +1971,68 @@ bool hasControlCharacters(const String& value) {
 }
 
 void connectStationWifi() {
-  WiFi.disconnect(false, false);
+  stationReconnectRequested = true;
+  lastWiFiRetry = millis();
   if (wifiSsid.length() == 0) {
     Serial.println("Station Wi-Fi is not configured; dashboard AP remains available.");
     return;
   }
 
+  Serial.println("Station Wi-Fi reconnect queued; setup AP clients will not be interrupted.");
+}
+
+void maintainStationWifi(uint32_t now) {
+  bool stationConnected = WiFi.isConnected();
+  if (WiFi.softAPgetStationNum() > 0) {
+    if (!stationConnected && stationConnectPending) {
+      WiFi.disconnect(false, false);
+      stationConnectPending = false;
+      lastWiFiRetry = now;
+      Serial.println("Paused station Wi-Fi attempt while a dashboard client is using the setup AP.");
+    }
+    return;
+  }
+
+  if (stationReconnectRequested) {
+    WiFi.disconnect(false, false);
+    stationReconnectRequested = false;
+    stationConnectPending = false;
+    lastWiFiRetry = now;
+    if (wifiSsid.length() == 0) {
+      Serial.println("Station Wi-Fi is not configured; dashboard AP remains available.");
+      return;
+    }
+
+    WiFi.begin(wifiSsid.c_str(), wifiPassword.c_str());
+    stationConnectStartedAt = now;
+    stationConnectPending = true;
+    Serial.print("Connecting to station Wi-Fi: ");
+    Serial.println(wifiSsid);
+    return;
+  }
+
+  if (stationConnected) {
+    stationConnectPending = false;
+    return;
+  }
+
+  if (stationConnectPending) {
+    if (now - stationConnectStartedAt < WIFI_CONNECT_TIMEOUT_MS) return;
+
+    WiFi.disconnect(false, false);
+    stationConnectPending = false;
+    lastWiFiRetry = now;
+    Serial.println("Station Wi-Fi attempt timed out; setup AP remains available.");
+    return;
+  }
+
+  if (wifiSsid.length() == 0 || now - lastWiFiRetry < WIFI_RETRY_INTERVAL_MS) return;
+
   WiFi.begin(wifiSsid.c_str(), wifiPassword.c_str());
-  Serial.print("Connecting to station Wi-Fi: ");
+  stationConnectStartedAt = now;
+  lastWiFiRetry = now;
+  stationConnectPending = true;
+  Serial.print("Retrying station Wi-Fi: ");
   Serial.println(wifiSsid);
 }
 
@@ -2097,7 +2156,7 @@ void setupWebServer() {
     }
 
     connectStationWifi();
-    server.send(200, "text/plain", "Settings saved. Station Wi-Fi is reconnecting.");
+    server.send(200, "text/plain", "Settings saved. Station Wi-Fi will reconnect when the setup AP is idle.");
   });
 
   server.on("/start", []() {
@@ -2304,8 +2363,9 @@ void setup() {
   loadAllFromFlash();
 
   WiFi.mode(WIFI_AP_STA);
+  WiFi.setAutoReconnect(false);
   WiFi.softAP(WIFI_NAME, WIFI_PASS, 1, 0, 4);
-  connectStationWifi();
+  lastWiFiRetry = millis();
 
   Serial.println();
   Serial.println("LineBot Started");
@@ -2366,12 +2426,7 @@ void loop() {
   server.handleClient();
 
   uint32_t now = millis();
-  if (wifiSsid.length() > 0 && !WiFi.isConnected() &&
-      WiFi.status() != WL_IDLE_STATUS &&
-      now - lastWiFiRetry >= 15000) {
-    lastWiFiRetry = now;
-    WiFi.reconnect();
-  }
+  maintainStationWifi(now);
 
   if (orderServePending &&
       (missionState == MISSION_WAITING_RETURN || !running) &&
