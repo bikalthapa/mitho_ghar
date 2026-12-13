@@ -21,9 +21,6 @@
 #include <WiFiClient.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
-#include <freertos/FreeRTOS.h>
-#include <freertos/semphr.h>
-#include <freertos/task.h>
 #include <sys/time.h>
 #include <time.h>
 
@@ -34,20 +31,20 @@
 #define SENSOR_COUNT 8
 
 const uint8_t sensorPins[SENSOR_COUNT] = {
-  4, 5, 6, 7, 15, 16, 17, 18
+  4, 5, 6, 7, 1, 2, 9, 10
 };
 
 #define LEDON 8
 
-#define ENA 9
-#define IN1 10
+#define ENA 15
+#define IN1 16
 #define IN2 11
 
 #define ENB 12
 #define IN3 13
 #define IN4 14
 
-#define BUZZER 1
+#define BUZZER 17
 #define BUTTON 21
 
 // =================================================
@@ -116,7 +113,7 @@ bmF0774BxL4YSFlhgjICICadVGNA3jdgUM/I2O2dgq43mLyjj0xMqTQrbO/7lZsm
 
 #define PID_INTERVAL 10
 #define CALIBRATION_SPEED 100
-#define CALIBRATION_ROTATION_TIME 3000
+#define CALIBRATION_MOVE_TIMEOUT_MS 500
 
 // Dead-end / line-lost 360° search settings
 #define SEARCH_SPEED 95
@@ -151,13 +148,12 @@ bmF0774BxL4YSFlhgjICICadVGNA3jdgUM/I2O2dgq43mLyjj0xMqTQrbO/7lZsm
 
 // NVS keys and namespace must be <= 15 characters
 #define NVS_NAMESPACE "linebot"
-#define BOT_HEARTBEAT_INTERVAL_MS 15000
 #define WIFI_RETRY_INTERVAL_MS 15000
 #define WIFI_CONNECT_TIMEOUT_MS 20000
 
 const char BOT_API_PATH[] = "/api/index.php";
 
-#define FW_VERSION "arena-5-markers v14 (AP-safe Wi-Fi reconnect)"
+#define FW_VERSION "arena-5-markers v17 (updated GPIO map)"
 
 // Motor PWM frequency. 10 kHz gives the L298N better low-speed torque than 20 kHz.
 // If the motors whine, raise the U-turn speed in the dashboard.
@@ -169,11 +165,15 @@ const char BOT_API_PATH[] = "/api/index.php";
 
 WebServer server(80);
 Preferences prefs;
-SemaphoreHandle_t botApiMutex = nullptr;
 
 uint16_t raw[SENSOR_COUNT];
 uint16_t sensorMin[SENSOR_COUNT];
 uint16_t sensorMax[SENSOR_COUNT];
+uint16_t previousSensorMin[SENSOR_COUNT];
+uint16_t previousSensorMax[SENSOR_COUNT];
+bool previousCalibrationValid = false;
+bool calibrationMoveActive = false;
+uint32_t lastCalibrationMove = 0;
 
 int sensorValue[SENSOR_COUNT];
 
@@ -181,6 +181,11 @@ int linePosition = 3500;
 int activeSensors = 0;
 int fullBlackSensors = 0;
 int fullBlackStreak = 0;
+float lastPidCorrection = 0;
+int lastLeftMotorRequest = 0;
+int lastRightMotorRequest = 0;
+int lastMotorASpeed = 0;
+int lastMotorBSpeed = 0;
 
 float Kp = 0.06;
 float Ki = 0.0;
@@ -231,7 +236,6 @@ bool invertRight = false;
 bool swapMotors = false;
 
 uint32_t lastPID = 0;
-uint32_t calibrationStart = 0;
 
 bool lastButton = HIGH;
 uint32_t buttonTime = 0;
@@ -252,6 +256,7 @@ void drive(int left, int right);
 void stopMotors();
 void stopBot();
 bool startBot(bool testMode = false);
+const char* missionName(MissionState m);
 
 // =================================================
 // 4. PERMANENT STORAGE (NVS / PREFERENCES)
@@ -374,6 +379,8 @@ void readSensors() {
 // =================================================
 
 void startCalibration() {
+  if (running || calibrating) return;
+
   running = false;
   missionState = MISSION_IDLE;
   searching = false;
@@ -386,67 +393,104 @@ void startCalibration() {
   returnMarkersSeen = 0;
   stopMotors();
 
+  previousCalibrationValid = calibrated;
+  for (int i = 0; i < SENSOR_COUNT; i++) {
+    previousSensorMin[i] = sensorMin[i];
+    previousSensorMax[i] = sensorMax[i];
+  }
+
   calibrating = true;
   calibrated = false;
-
-  calibrationStart = millis();
+  calibrationMoveActive = false;
+  lastCalibrationMove = millis();
 
   for (int i = 0; i < SENSOR_COUNT; i++) {
     sensorMin[i] = 65535;
     sensorMax[i] = 0;
   }
 
-  Serial.println("Automatic calibration started.");
-  Serial.println("Robot rotating 360 degrees...");
-
-  drive(-CALIBRATION_SPEED, CALIBRATION_SPEED);
+  Serial.println("Manual calibration started. Use dashboard direction controls.");
 }
 
-void calibrationTask() {
+void sampleCalibrationSensors() {
   readSensors();
 
   for (int i = 0; i < SENSOR_COUNT; i++) {
     if (raw[i] < sensorMin[i]) sensorMin[i] = raw[i];
     if (raw[i] > sensorMax[i]) sensorMax[i] = raw[i];
   }
+}
 
-  if (millis() - calibrationStart >= CALIBRATION_ROTATION_TIME) {
-    stopMotors();
+void restorePreviousCalibration() {
+  for (int i = 0; i < SENSOR_COUNT; i++) {
+    sensorMin[i] = previousSensorMin[i];
+    sensorMax[i] = previousSensorMax[i];
+  }
+  calibrated = previousCalibrationValid;
+}
 
-    calibrating = false;
-    calibrated = true;
+bool finishCalibration() {
+  calibrationMoveActive = false;
+  stopMotors();
+  sampleCalibrationSensors();
+  calibrating = false;
 
-    Serial.println("\nCalibration Results:");
+  bool calibrationValid = true;
+  Serial.println("\nCalibration Results:");
 
-    for (int i = 0; i < SENSOR_COUNT; i++) {
-      uint16_t range = sensorMax[i] - sensorMin[i];
+  for (int i = 0; i < SENSOR_COUNT; i++) {
+    uint16_t range = sensorMax[i] - sensorMin[i];
 
-      Serial.printf(
-        "S%d MIN=%u MAX=%u RANGE=%u\n",
-        i + 1,
-        sensorMin[i],
-        sensorMax[i],
-        range
-      );
-
-      if (range < MIN_RANGE) {
-        calibrated = false;
-      }
-    }
-
-    Serial.println(
-      calibrated ?
-      "Calibration successful!" :
-      "Calibration failed! Check sensors."
+    Serial.printf(
+      "S%d MIN=%u MAX=%u RANGE=%u\n",
+      i + 1,
+      sensorMin[i],
+      sensorMax[i],
+      range
     );
 
-    if (calibrated) {
-      saveCalibrationToFlash();
+    if (range < MIN_RANGE) {
+      calibrationValid = false;
     }
+  }
 
-    digitalWrite(BUZZER, HIGH);
-    delay(100);
-    digitalWrite(BUZZER, LOW);
+  if (calibrationValid) {
+    calibrated = true;
+    saveCalibrationToFlash();
+  } else {
+    restorePreviousCalibration();
+  }
+
+  Serial.println(
+    calibrationValid ?
+    "Calibration successful!" :
+    "Calibration failed: each sensor must see both dark and light."
+  );
+
+  digitalWrite(BUZZER, HIGH);
+  delay(100);
+  digitalWrite(BUZZER, LOW);
+  return calibrationValid;
+}
+
+void cancelCalibration() {
+  if (!calibrating) return;
+
+  calibrationMoveActive = false;
+  calibrating = false;
+  stopMotors();
+  restorePreviousCalibration();
+  Serial.println("Calibration cancelled; previous calibration restored.");
+}
+
+void calibrationTask() {
+  sampleCalibrationSensors();
+
+  if (calibrationMoveActive &&
+      millis() - lastCalibrationMove >= CALIBRATION_MOVE_TIMEOUT_MS) {
+    calibrationMoveActive = false;
+    stopMotors();
+    Serial.println("Calibration movement timed out; motors stopped.");
   }
 }
 
@@ -516,11 +560,17 @@ void motorChannel(
 }
 
 void drive(int left, int right) {
+  lastLeftMotorRequest = left;
+  lastRightMotorRequest = right;
+
   if (swapMotors) {
     int temp = left;
     left = right;
     right = temp;
   }
+
+  lastMotorASpeed = invertLeft ? -left : left;
+  lastMotorBSpeed = invertRight ? -right : right;
 
   motorChannel(ENA, IN1, IN2, left, invertLeft);
   motorChannel(ENB, IN3, IN4, right, invertRight);
@@ -546,23 +596,6 @@ void brakeMotors() {
 // =================================================
 // 9. START / STOP
 // =================================================
-
-class BotApiMutexGuard {
- public:
-  explicit BotApiMutexGuard(SemaphoreHandle_t mutex)
-      : mutex_(mutex),
-        locked_(mutex_ == nullptr || xSemaphoreTake(mutex_, portMAX_DELAY) == pdTRUE) {}
-
-  ~BotApiMutexGuard() {
-    if (mutex_ != nullptr && locked_) xSemaphoreGive(mutex_);
-  }
-
-  bool locked() const { return locked_; }
-
- private:
-  SemaphoreHandle_t mutex_;
-  bool locked_;
-};
 
 String botApiBaseUrl(const String& configuredUrl) {
   String baseUrl = configuredUrl;
@@ -598,14 +631,6 @@ bool botApiRequest(const char* action, const char* method, const String& body,
   if (!WiFi.isConnected()) {
     error = "Station Wi-Fi is not connected.";
     return false;
-  }
-  BotApiMutexGuard apiLock(botApiMutex);
-  if (!apiLock.locked()) {
-    error = "Could not lock the API connection.";
-    return false;
-  }
-  if (botApiMode == "bridge" && strcmp(action, "heartbeat") == 0) {
-    return true;
   }
 
   bool useBridge = botApiMode == "bridge";
@@ -707,20 +732,6 @@ bool botApiRequest(const char* action, const char* method, const String& body,
     return false;
   }
   return true;
-}
-
-void botHeartbeatTask(void* parameter) {
-  (void)parameter;
-  for (;;) {
-    if (WiFi.isConnected() && botApiMode == "direct") {
-      String responseBody;
-      String error;
-      if (!botApiRequest("heartbeat", "POST", "{}", responseBody, error)) {
-        Serial.println("Bot heartbeat failed: " + error);
-      }
-    }
-    vTaskDelay(pdMS_TO_TICKS(BOT_HEARTBEAT_INTERVAL_MS));
-  }
 }
 
 bool jsonFieldValueStart(const String& json, const char* key, int& valueStart) {
@@ -973,6 +984,7 @@ bool startBot(bool testMode) {
 }
 
 void stopBot() {
+  cancelCalibration();
   running = false;
   testMovementMode = false;
   missionState = MISSION_IDLE;
@@ -1311,6 +1323,7 @@ void followLine() {
       Kp * error +
       Ki * integral +
       Kd * derivative;
+  lastPidCorrection = correction;
 
   int left = constrain(
     (int)(baseSpeed + correction),
@@ -1340,7 +1353,9 @@ void buttonTask() {
       lastButton = current;
 
       if (current == LOW) {
-        if (running) {
+        if (calibrating) {
+          cancelCalibration();
+        } else if (running) {
           stopBot();
         } else {
           if (!startBot()) {
@@ -1451,6 +1466,19 @@ const char webpage[] PROGMEM = R"rawliteral(
 
     .sensor.active {
       background: #15803d;
+    }
+
+    .calibration-moves {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      max-width: 360px;
+      margin: 12px auto;
+    }
+
+    .calibration-moves button {
+      touch-action: none;
+      user-select: none;
     }
 
     .value {
@@ -1581,15 +1609,45 @@ const char webpage[] PROGMEM = R"rawliteral(
 
       <h3>Sensor Calibration</h3>
 
-      <button class="orange" onclick="calibrateRobot()">
-        Calibrate (Automatic 360°)
+      <button class="orange" id="calibrateButton" onclick="calibrateRobot()">
+        Start Manual Calibration
       </button>
 
       <p><small>
-      Place the robot on a surface containing both black and white areas.
-      The robot will automatically rotate while collecting sensor readings.
-      Keep sufficient space around the robot.
+      Hold a direction button to move; release it to stop. Sensor readings and
+      min/max values are collected until you finish. Move across the darkest
+      and lightest surfaces under every sensor.
       </small></p>
+
+      <div id="calibrationControls" hidden>
+        <div class="calibration-moves">
+          <span></span>
+          <button type="button" onpointerdown="startCalibrationMove(event, 'forward')"
+            onpointerup="stopCalibrationMove()" onpointerleave="stopCalibrationMove()"
+            onpointercancel="stopCalibrationMove()">Forward</button>
+          <span></span>
+          <button type="button" onpointerdown="startCalibrationMove(event, 'left')"
+            onpointerup="stopCalibrationMove()" onpointerleave="stopCalibrationMove()"
+            onpointercancel="stopCalibrationMove()">Left</button>
+          <button type="button" class="red" onclick="stopCalibrationMove()">Stop</button>
+          <button type="button" onpointerdown="startCalibrationMove(event, 'right')"
+            onpointerup="stopCalibrationMove()" onpointerleave="stopCalibrationMove()"
+            onpointercancel="stopCalibrationMove()">Right</button>
+          <span></span>
+          <button type="button" onpointerdown="startCalibrationMove(event, 'backward')"
+            onpointerup="stopCalibrationMove()" onpointerleave="stopCalibrationMove()"
+            onpointercancel="stopCalibrationMove()">Backward</button>
+          <span></span>
+        </div>
+        <button type="button" class="green" onclick="finishCalibration()">
+          Finish & Save Calibration
+        </button>
+        <button type="button" class="red" onclick="cancelDashboardCalibration()">
+          Cancel Calibration
+        </button>
+      </div>
+
+      <p><small id="calibrationMessage"></small></p>
 
     </div>
 
@@ -1658,12 +1716,185 @@ const char webpage[] PROGMEM = R"rawliteral(
 
     </div>
 
+    <div class="card">
+
+      <h3>Diagnostic Log</h3>
+      <p><small>
+      Start capture before a test run, then copy the timestamped sensor, PID,
+      route, and motor-output samples to share. Wi-Fi credentials are not included.
+      The log keeps the newest 600 entries.
+      </small></p>
+
+      <button class="orange" id="diagnosticCaptureButton" onclick="toggleDiagnosticCapture()">
+        Start Capture
+      </button>
+      <button class="green" onclick="copyDiagnosticLog()">
+        Copy Log
+      </button>
+      <button class="red" onclick="clearDiagnosticLog()">
+        Clear Log
+      </button>
+
+      <p><small id="diagnosticMessage"></small></p>
+      <textarea id="diagnosticLog" rows="12" readonly spellcheck="false"
+        placeholder="Start capture to collect dashboard diagnostics."></textarea>
+
+    </div>
+
     <script>
 
       const $ = id => document.getElementById(id);
 
       let pollingTimer = null;
       let robotRunning = false;
+      let calibrationActive = false;
+      let calibrationMoveDirection = null;
+      let calibrationMoveTimer = null;
+      let calibrationCommandPending = false;
+      let calibrationCommandQueue = Promise.resolve();
+      const MAX_DIAGNOSTIC_ENTRIES = 600;
+      let diagnosticCapture = false;
+      let diagnosticEntries = [];
+      let droppedDiagnosticEntries = 0;
+
+      const appendDiagnosticEntry = (type, details) => {
+        diagnosticEntries.push(
+          `${new Date().toISOString()} ${type} ${JSON.stringify(details)}`
+        );
+        if (diagnosticEntries.length > MAX_DIAGNOSTIC_ENTRIES) {
+          diagnosticEntries.shift();
+          droppedDiagnosticEntries++;
+        }
+
+        const dropped = droppedDiagnosticEntries > 0
+          ? `# Older entries omitted: ${droppedDiagnosticEntries}\n`
+          : '';
+        $('diagnosticLog').value = dropped + diagnosticEntries.join('\n');
+        $('diagnosticLog').scrollTop = $('diagnosticLog').scrollHeight;
+      };
+
+      const toggleDiagnosticCapture = () => {
+        diagnosticCapture = !diagnosticCapture;
+        $('diagnosticCaptureButton').textContent =
+          diagnosticCapture ? 'Stop Capture' : 'Start Capture';
+        $('diagnosticMessage').textContent = diagnosticCapture
+          ? 'Capturing dashboard samples.'
+          : 'Capture stopped; current log is ready to copy.';
+
+        appendDiagnosticEntry('event', {
+          event: diagnosticCapture ? 'capture_started' : 'capture_stopped'
+        });
+
+        if (diagnosticCapture) startLiveUpdates();
+      };
+
+      const copyDiagnosticLog = async () => {
+        const text = $('diagnosticLog').value;
+        if (!text) {
+          $('diagnosticMessage').textContent = 'There is no log to copy yet.';
+          return;
+        }
+
+        try {
+          if (navigator.clipboard && window.isSecureContext) {
+            await navigator.clipboard.writeText(text);
+            $('diagnosticMessage').textContent = 'Log copied to clipboard.';
+            return;
+          }
+        } catch (e) {
+          console.warn('Clipboard API unavailable; trying selection copy.', e);
+        }
+
+        const field = $('diagnosticLog');
+        field.focus();
+        field.select();
+        let copied = false;
+        try {
+          copied = document.execCommand('copy');
+        } catch (e) {
+          console.warn('Clipboard copy was blocked.', e);
+        }
+        $('diagnosticMessage').textContent = copied
+          ? 'Log copied to clipboard.'
+          : 'Copy was blocked. The log is selected; copy it manually.';
+      };
+
+      const clearDiagnosticLog = () => {
+        diagnosticEntries = [];
+        droppedDiagnosticEntries = 0;
+        $('diagnosticLog').value = '';
+        $('diagnosticMessage').textContent = 'Log cleared.';
+        if (diagnosticCapture) {
+          appendDiagnosticEntry('event', { event: 'capture_continues' });
+        }
+      };
+
+      const queueCalibrationCommand = (direction) => {
+        calibrationCommandQueue = calibrationCommandQueue
+          .catch(() => {})
+          .then(async () => {
+            const response = await fetch(
+              '/calibration/move',
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: new URLSearchParams({ direction }).toString()
+              }
+            );
+            const message = await response.text();
+            if (!response.ok) throw new Error(message);
+          })
+          .catch(e => {
+            console.error(e);
+            $('calibrationMessage').textContent =
+              e.message || 'Calibration movement command failed.';
+          });
+        return calibrationCommandQueue;
+      };
+
+      const sendCalibrationMove = (direction) => {
+        if (calibrationMoveDirection !== direction || calibrationCommandPending) return;
+        calibrationCommandPending = true;
+        queueCalibrationCommand(direction).finally(() => {
+          calibrationCommandPending = false;
+        });
+      };
+
+      const startCalibrationMove = (event, direction) => {
+        event.preventDefault();
+        if (!calibrationActive) return;
+
+        if (calibrationMoveDirection !== direction) {
+          stopCalibrationMove();
+          calibrationMoveDirection = direction;
+        }
+        sendCalibrationMove(direction);
+        if (calibrationMoveTimer === null) {
+          calibrationMoveTimer = setInterval(
+            () => sendCalibrationMove(direction),
+            150
+          );
+        }
+      };
+
+      const stopCalibrationMove = async () => {
+        if (calibrationMoveTimer !== null) {
+          clearInterval(calibrationMoveTimer);
+          calibrationMoveTimer = null;
+        }
+        if (calibrationMoveDirection !== null) {
+          calibrationMoveDirection = null;
+          queueCalibrationCommand('stop');
+        }
+        await calibrationCommandQueue;
+      };
+
+      window.addEventListener('pointerup', stopCalibrationMove);
+      window.addEventListener('pointercancel', stopCalibrationMove);
+      window.addEventListener('blur', stopCalibrationMove);
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) stopCalibrationMove();
+      });
 
       const updateApiModeFields = () => {
         $('botTokenLabel').hidden = $('apiMode').value !== 'bridge';
@@ -1679,9 +1910,47 @@ const char webpage[] PROGMEM = R"rawliteral(
       };
 
       const calibrateRobot = async () => {
-        await request('/calibrate');
-        robotRunning = false;
-        startLiveUpdates();
+        try {
+          const response = await fetch('/calibrate');
+          const message = await response.text();
+          if (!response.ok) throw new Error(message);
+          calibrationActive = true;
+          $('calibrationMessage').textContent = message;
+          startLiveUpdates();
+        } catch (e) {
+          console.error(e);
+          $('calibrationMessage').textContent =
+            e.message || 'Could not start calibration.';
+        }
+      };
+
+      const finishCalibration = async () => {
+        await stopCalibrationMove();
+        try {
+          const response = await fetch('/calibration/finish', { method: 'POST' });
+          const message = await response.text();
+          $('calibrationMessage').textContent = message;
+          await updateLiveData();
+        } catch (e) {
+          console.error(e);
+          $('calibrationMessage').textContent =
+            e.message || 'Could not finish calibration.';
+        }
+      };
+
+      const cancelDashboardCalibration = async () => {
+        await stopCalibrationMove();
+        try {
+          const response = await fetch('/calibration/cancel', { method: 'POST' });
+          const message = await response.text();
+          if (!response.ok) throw new Error(message);
+          $('calibrationMessage').textContent = message;
+          await updateLiveData();
+        } catch (e) {
+          console.error(e);
+          $('calibrationMessage').textContent =
+            e.message || 'Could not cancel calibration.';
+        }
       };
 
       const updateRouteStatus = (s) => {
@@ -1766,7 +2035,7 @@ const char webpage[] PROGMEM = R"rawliteral(
             s.running ? (s.testMode ? 'RUNNING (TEST)' : 'RUNNING') : 'STOPPED';
 
           $('cal').textContent =
-            s.calibrated ? 'YES' : 'NO';
+            s.calibrating ? 'IN PROGRESS' : s.calibrated ? 'YES' : 'NO';
 
           $('kp').value = s.kp;
           $('ki').value = s.ki;
@@ -1784,8 +2053,11 @@ const char webpage[] PROGMEM = R"rawliteral(
 
           updateRouteStatus(s);
           robotRunning = s.running;
+          calibrationActive = s.calibrating;
+          $('calibrationControls').hidden = !s.calibrating;
+          $('calibrateButton').disabled = s.running || s.calibrating;
 
-          if (robotRunning) {
+          if (robotRunning || calibrationActive) {
             startLiveUpdates();
           }
 
@@ -1872,10 +2144,7 @@ const char webpage[] PROGMEM = R"rawliteral(
       const stopRobot = async () => {
         await request('/stop');
         robotRunning = false;
-        stopLiveUpdates();
-        $('status').textContent = 'STOPPED';
-        $('route').textContent = 'IDLE';
-        $('returnBtn').hidden = true;
+        await updateLiveData();
       };
 
       const startLiveUpdates = () => {
@@ -1896,27 +2165,69 @@ const char webpage[] PROGMEM = R"rawliteral(
           let response = await fetch('/status');
           let s = await response.json();
 
+          if (diagnosticCapture) {
+            appendDiagnosticEntry('sample', {
+              firmware: s.firmware,
+              running: s.running,
+              testMode: s.testMode,
+              mission: s.mission,
+              calibrating: s.calibrating,
+              calibrated: s.calibrated,
+              position: s.position,
+              raw: s.raw,
+              sensors: s.value,
+              pid: { kp: s.kp, ki: s.ki, kd: s.kd },
+              base: s.base,
+              max: s.max,
+              correction: s.pidCorrection,
+              leftRequest: s.leftRequest,
+              rightRequest: s.rightRequest,
+              motorA: s.motorA,
+              motorB: s.motorB,
+              invertLeft: s.left,
+              invertRight: s.right,
+              swapMotors: s.swap,
+              markers: s.markers,
+              target: s.target,
+              calibrationMin: s.calMin,
+              calibrationMax: s.calMax,
+              wifiConnected: s.wifiConnected
+            });
+          }
+
           robotRunning = s.running;
           let isCalibrating = s.calibrating;
+          calibrationActive = isCalibrating;
 
           $('status').textContent =
             isCalibrating ? 'CALIBRATING' :
             s.running ? (s.testMode ? 'RUNNING (TEST)' : 'RUNNING') : 'STOPPED';
 
           $('cal').textContent =
-            s.calibrated ? 'YES' :
-            isCalibrating ? 'IN PROGRESS' : 'NO';
+            isCalibrating ? 'IN PROGRESS' :
+            s.calibrated ? 'YES' : 'NO';
 
           $('pos').textContent = s.position;
+          $('calibrationControls').hidden = !isCalibrating;
+          $('calibrateButton').disabled = s.running || isCalibrating;
           updateRouteStatus(s);
 
-          $('sensors').innerHTML = s.raw.map((v,i) => `
-            <div class="sensor ${s.value[i] > 250 ? 'active' : ''}">
-              <small>S${i+1}</small>
-              <div class="value">${v}</div>
-              <small>${isCalibrating ? 'Sampling...' : s.value[i]}</small>
-            </div>
-          `).join('');
+          $('sensors').innerHTML = s.raw.map((v,i) => {
+            const isActive = isCalibrating
+              ? s.calMin[i] !== 65535 &&
+                v >= (s.calMin[i] + s.calMax[i]) / 2
+              : s.value[i] > 250;
+            const calibrationRange = s.calMin[i] === 65535
+              ? 'MIN -- / MAX --'
+              : `MIN ${s.calMin[i]} / MAX ${s.calMax[i]}`;
+            return `
+              <div class="sensor ${isActive ? 'active' : ''}">
+                <small>S${i+1}</small>
+                <div class="value">${v}</div>
+                <small>${isCalibrating ? calibrationRange : s.value[i]}</small>
+              </div>
+            `;
+          }).join('');
 
           if (!s.running && !isCalibrating) {
             stopLiveUpdates();
@@ -1924,6 +2235,9 @@ const char webpage[] PROGMEM = R"rawliteral(
 
         } catch(e) {
           console.error(e);
+          if (diagnosticCapture) {
+            appendDiagnosticEntry('error', { message: e.message || String(e) });
+          }
         }
       };
 
@@ -2128,31 +2442,24 @@ void setupWebServer() {
       return;
     }
 
-    {
-      BotApiMutexGuard apiLock(botApiMutex);
-      if (!apiLock.locked()) {
-        server.send(503, "text/plain", "Could not update the network configuration.");
-        return;
-      }
-      String oldSsid = wifiSsid;
-      String oldPassword = wifiPassword;
-      String oldApiUrl = botApiUrl;
-      String oldApiMode = botApiMode;
-      String oldBotToken = botToken;
-      wifiSsid = requestedSsid;
-      wifiPassword = requestedPassword;
-      botApiUrl = requestedApiUrl;
-      botApiMode = requestedApiMode;
-      botToken = requestedBotToken;
-      if (!saveNetworkSettingsToFlash()) {
-        wifiSsid = oldSsid;
-        wifiPassword = oldPassword;
-        botApiUrl = oldApiUrl;
-        botApiMode = oldApiMode;
-        botToken = oldBotToken;
-        server.send(500, "text/plain", "Could not save network settings to flash.");
-        return;
-      }
+    String oldSsid = wifiSsid;
+    String oldPassword = wifiPassword;
+    String oldApiUrl = botApiUrl;
+    String oldApiMode = botApiMode;
+    String oldBotToken = botToken;
+    wifiSsid = requestedSsid;
+    wifiPassword = requestedPassword;
+    botApiUrl = requestedApiUrl;
+    botApiMode = requestedApiMode;
+    botToken = requestedBotToken;
+    if (!saveNetworkSettingsToFlash()) {
+      wifiSsid = oldSsid;
+      wifiPassword = oldPassword;
+      botApiUrl = oldApiUrl;
+      botApiMode = oldApiMode;
+      botToken = oldBotToken;
+      server.send(500, "text/plain", "Could not save network settings to flash.");
+      return;
     }
 
     connectStationWifi();
@@ -2204,10 +2511,71 @@ void setupWebServer() {
   });
 
   server.on("/calibrate", []() {
-    if (!running && !calibrating) {
-      startCalibration();
+    if (running || calibrating) {
+      server.send(409, "text/plain", "Stop the robot before starting calibration.");
+      return;
     }
+
+    startCalibration();
+    server.send(200, "text/plain", "Manual calibration started. Use the direction buttons.");
+  });
+
+  server.on("/calibration/move", HTTP_POST, []() {
+    if (!calibrating) {
+      server.send(409, "text/plain", "Start calibration before moving.");
+      return;
+    }
+    if (!server.hasArg("direction")) {
+      server.send(400, "text/plain", "A calibration movement direction is required.");
+      return;
+    }
+
+    String direction = server.arg("direction");
+    int left = 0;
+    int right = 0;
+    if (direction == "forward") {
+      left = CALIBRATION_SPEED;
+      right = CALIBRATION_SPEED;
+    } else if (direction == "backward") {
+      left = -CALIBRATION_SPEED;
+      right = -CALIBRATION_SPEED;
+    } else if (direction == "left") {
+      left = -CALIBRATION_SPEED;
+      right = CALIBRATION_SPEED;
+    } else if (direction == "right") {
+      left = CALIBRATION_SPEED;
+      right = -CALIBRATION_SPEED;
+    } else if (direction != "stop") {
+      server.send(400, "text/plain", "Use forward, backward, left, right, or stop.");
+      return;
+    }
+
+    calibrationMoveActive = direction != "stop";
+    lastCalibrationMove = millis();
+    drive(left, right);
     server.send(200, "text/plain", "OK");
+  });
+
+  server.on("/calibration/finish", HTTP_POST, []() {
+    if (!calibrating) {
+      server.send(409, "text/plain", "There is no active calibration.");
+      return;
+    }
+    if (!finishCalibration()) {
+      server.send(422, "text/plain",
+                  "Calibration range was too small for one or more sensors; previous calibration was restored.");
+      return;
+    }
+    server.send(200, "text/plain", "Calibration saved successfully.");
+  });
+
+  server.on("/calibration/cancel", HTTP_POST, []() {
+    if (!calibrating) {
+      server.send(409, "text/plain", "There is no active calibration.");
+      return;
+    }
+    cancelCalibration();
+    server.send(200, "text/plain", "Calibration cancelled; previous calibration restored.");
   });
 
   server.on("/settings", []() {
@@ -2287,6 +2655,8 @@ void setupWebServer() {
     json += ",\"orderId\":" + String(activeOrderId);
     json += ",\"orderUpdatePending\":" + String(orderServePending ? "true" : "false");
     json += ",\"wifiConnected\":" + String(WiFi.isConnected() ? "true" : "false");
+    json += ",\"firmware\":\"" + String(FW_VERSION) + "\"";
+    json += ",\"mission\":\"" + String(missionName(missionState)) + "\"";
     json += ",\"target\":" + String(targetMarkerCount);
     json += ",\"markers\":" + String(missionState == MISSION_RETURNING || missionState == MISSION_KITCHEN_TURNING ? returnMarkersSeen : markersPassed);
     json += ",\"turnMs\":" + String(turnaroundTime);
@@ -2298,6 +2668,11 @@ void setupWebServer() {
         "true" : "false");
 
     json += ",\"position\":" + String(linePosition);
+    json += ",\"pidCorrection\":" + String(lastPidCorrection, 3);
+    json += ",\"leftRequest\":" + String(lastLeftMotorRequest);
+    json += ",\"rightRequest\":" + String(lastRightMotorRequest);
+    json += ",\"motorA\":" + String(lastMotorASpeed);
+    json += ",\"motorB\":" + String(lastMotorBSpeed);
 
     json += ",\"kp\":" + String(Kp, 4);
     json += ",\"ki\":" + String(Ki, 4);
@@ -2323,6 +2698,18 @@ void setupWebServer() {
       if (i < SENSOR_COUNT - 1) json += ",";
     }
 
+    json += "],\"calMin\":[";
+    for (int i = 0; i < SENSOR_COUNT; i++) {
+      json += String(sensorMin[i]);
+      if (i < SENSOR_COUNT - 1) json += ",";
+    }
+
+    json += "],\"calMax\":[";
+    for (int i = 0; i < SENSOR_COUNT; i++) {
+      json += String(sensorMax[i]);
+      if (i < SENSOR_COUNT - 1) json += ",";
+    }
+
     json += "]}";
 
     server.send(200, "application/json", json);
@@ -2337,10 +2724,6 @@ void setupWebServer() {
 
 void setup() {
   Serial.begin(115200);
-  botApiMutex = xSemaphoreCreateMutex();
-  if (botApiMutex == nullptr) {
-    Serial.println("Could not create the API request mutex; bot heartbeat is disabled.");
-  }
 
   pinMode(LEDON, OUTPUT);
   digitalWrite(LEDON, HIGH);
@@ -2379,14 +2762,6 @@ void setup() {
   Serial.println(botApiUrl);
 
   setupWebServer();
-  if (botApiMutex != nullptr) {
-    BaseType_t taskCreated = xTaskCreatePinnedToCore(
-      botHeartbeatTask, "botHeartbeat", 16384, nullptr, 1, nullptr, 0
-    );
-    if (taskCreated != pdPASS) {
-      Serial.println("Could not start the bot heartbeat task.");
-    }
-  }
 
   digitalWrite(BUZZER, HIGH);
   delay(100);

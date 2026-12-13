@@ -5,29 +5,30 @@
       "OUT2": "GPIO 5",
       "OUT3": "GPIO 6",
       "OUT4": "GPIO 7",
-      "OUT5": "GPIO 15",
-      "OUT6": "GPIO 16",
-      "OUT7": "GPIO 17",
-      "OUT8": "GPIO 18",
+      "OUT5": "GPIO 1",
+      "OUT6": "GPIO 2",
+      "OUT7": "GPIO 9",
+      "OUT8": "GPIO 10",
       "LEDON": "GPIO 8",
       "VCC": "3V3",
       "GND": "GND"
     },
     "L298N": {
-      "ENA": "GPIO 9",
-      "IN1": "GPIO 10",
+      "ENA": "GPIO 15",
+      "IN1": "GPIO 16",
       "IN2": "GPIO 11",
       "ENB": "GPIO 12",
       "IN3": "GPIO 13",
       "IN4": "GPIO 14"
     },
     "Buzzer": {
-      "Signal": "GPIO 1",
+      "Signal": "GPIO 17",
       "GND": "GND"
     },
     "Push Button": {
-      "Terminal 1": "GPIO 21",
-      "Terminal 2": "GND"
+      "Status": "NOT CONNECTED YET",
+      "Terminal 1 (later)": "GPIO 21",
+      "Terminal 2 (later)": "GND"
     }
   },
   "L298N": {
@@ -39,14 +40,8 @@
     "GND": "Battery negative"
   },
   "Power": {
-    "Battery positive": [
-      "L298N 12V/VS",
-      "Buck converter IN+"
-    ],
-    "Battery negative": [
-      "L298N GND",
-      "Buck converter IN-"
-    ],
+    "Battery positive": ["L298N 12V/VS", "Buck converter IN+"],
+    "Battery negative": ["L298N GND", "Buck converter IN-"],
     "Buck converter OUT+": "ESP32-S3 5V/VIN",
     "Buck converter OUT-": "ESP32-S3 GND",
     "Common ground": [
@@ -57,7 +52,7 @@
     ]
   },
   "Notes": [
-    "Remove the ENA and ENB jumpers on the L298N before connecting GPIO 9 and GPIO 12.",
+    "Remove the ENA and ENB jumpers on the L298N before connecting GPIO 15 and GPIO 12.",
     "Set the buck converter output to 5V and check it with a multimeter before connecting the ESP32.",
     "Use 3.3V for QTR-8RC VCC.",
     "Use a transistor driver for the buzzer if it needs more current than an ESP32 GPIO can provide.",

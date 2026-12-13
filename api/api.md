@@ -83,9 +83,9 @@ use it only on a trusted local network.
 | `GET` | `?resource=bot&action=next_ready` | Return the next ready order for tables T01-T04 |
 | `POST` | `?resource=bot&action=served` | Mark a delivered ready order as served |
 
-The firmware sends a heartbeat every 15 seconds while station Wi-Fi is
-connected. The admin-only `GET ?resource=bot_status` endpoint reports the bot
-as connected when its last heartbeat was received within the past 60 seconds.
+The firmware no longer sends the heartbeat. The endpoint remains available for
+compatibility, but the admin-only `GET ?resource=bot_status` endpoint will report
+the bot as disconnected once its last heartbeat is more than 60 seconds old.
 This indicates recent API reachability, not the bot's physical or motor state.
 
 In bridge mode, the ESP32 reports completion to the Cloudflare Worker. The
