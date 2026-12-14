@@ -31,9 +31,73 @@ require_once __DIR__ . '/../includes/worker_bridge.php';
 
 function respond(int $status, array $payload): void
 {
+    $responseBody = json_encode(
+        $payload,
+        JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
+    );
+    if ($responseBody === false) {
+        error_log('Could not encode the API response.');
+        $responseBody = '';
+    }
+    logBotApiExchange($status, $responseBody);
     http_response_code($status);
-    echo json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    echo $responseBody;
     exit;
+}
+
+function logBotApiExchange(int $status, string $responseBody): void
+{
+    if (($_GET['resource'] ?? '') !== 'bot') {
+        return;
+    }
+
+    $rawRequestBody = file_get_contents('php://input');
+    $requestBody = [];
+    if (is_string($rawRequestBody) && trim($rawRequestBody) !== '') {
+        $decodedRequestBody = json_decode($rawRequestBody, true);
+        $requestBody = json_last_error() === JSON_ERROR_NONE
+            ? $decodedRequestBody
+            : '[invalid JSON]';
+    }
+
+    $decodedResponseBody = json_decode($responseBody, true);
+    $action = is_string($_GET['action'] ?? null) ? $_GET['action'] : '';
+    $record = [
+        'timestamp' => date(DATE_ATOM),
+        'request' => [
+            'method' => $_SERVER['REQUEST_METHOD'] ?? 'UNKNOWN',
+            'path' => '/api/index.php?resource=bot&action=' . rawurlencode($action),
+            'action' => $action,
+            'body' => $requestBody,
+        ],
+        'response' => [
+            'http_status' => $status,
+            'body' => json_last_error() === JSON_ERROR_NONE
+                ? $decodedResponseBody
+                : $responseBody,
+        ],
+    ];
+    $line = json_encode(
+        $record,
+        JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
+    );
+    if ($line === false) {
+        error_log('Could not encode the bot API exchange log entry.');
+        return;
+    }
+
+    $logDirectory = __DIR__ . '/../logs';
+    if (!is_dir($logDirectory) &&
+        !mkdir($logDirectory, 0750, true) &&
+        !is_dir($logDirectory)) {
+        error_log('Could not create the bot API log directory.');
+        return;
+    }
+
+    $logFile = $logDirectory . '/bot_api.log';
+    if (file_put_contents($logFile, $line . PHP_EOL, FILE_APPEND | LOCK_EX) === false) {
+        error_log('Could not write the bot API exchange log.');
+    }
 }
 
 function success($data, int $status = 200): void
